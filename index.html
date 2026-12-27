@@ -1,0 +1,1697 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <title>ONE BEAUTY SALON 門市營運管理系統</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+      background-color: #f7f2ec;
+      color: #4e3827;
+      margin: 0;
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script>
+    (function () {
+      function showFatal(msg) {
+        var root = document.getElementById('root');
+        if (!root) return;
+        root.innerHTML =
+          '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:#f7f2ec;">' +
+          '<div style="background:#fff;border-radius:24px;padding:24px;max-width:440px;width:100%;border:1px solid #fecaca;text-align:center;">' +
+          '<div style="font-weight:900;color:#dc2626;font-size:16px;margin-bottom:10px;">畫面載入發生錯誤</div>' +
+          '<pre style="font-size:12px;background:#fef2f2;color:#b91c1c;padding:12px;border-radius:12px;overflow:auto;text-align:left;white-space:pre-wrap;">' +
+          String(msg || '未知錯誤').replace(/</g, '&lt;') +
+          '</pre>' +
+          '<button id="ob-clear-reload" style="margin-top:14px;width:100%;padding:10px;border-radius:12px;background:#8c6b4f;color:#fff;font-weight:800;border:none;cursor:pointer;">清除快取並重新載入</button>' +
+          '</div></div>';
+        var btn = document.getElementById('ob-clear-reload');
+        if (btn) {
+          btn.onclick = function () {
+            try { localStorage.removeItem('one_beauty_salon_v1'); } catch (e) {}
+            try { sessionStorage.clear(); } catch (e) {}
+            var done = function () {
+              try {
+                var u = new URL(location.href);
+                u.searchParams.set('v', String(Date.now()));
+                location.replace(u.toString());
+              } catch (e) {
+                location.reload();
+              }
+            };
+            var tasks = [];
+            if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+              tasks.push(
+                navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                }).catch(function () {})
+              );
+            }
+            if (window.caches && caches.keys) {
+              tasks.push(
+                caches.keys().then(function (keys) {
+                  return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                }).catch(function () {})
+              );
+            }
+            if (tasks.length > 0 && Promise.allSettled) {
+              Promise.allSettled(tasks).then(done);
+            } else {
+              done();
+            }
+          };
+        }
+      }
+
+      window.addEventListener('error', function (e) {
+        if (e && (e.message || e.error)) {
+          showFatal(e.message || (e.error && e.error.message) || '腳本錯誤');
+        }
+      });
+      window.addEventListener('unhandledrejection', function (e) {
+        var r = e && e.reason;
+        showFatal((r && r.message) || String(r || '未處理的 Promise 錯誤'));
+      });
+    })();
+  </script>
+
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+    import { getFirestore, doc, onSnapshot, setDoc } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+
+    if (!window.React || !window.ReactDOM) {
+      document.getElementById('root').innerHTML =
+        '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;font-weight:800;color:#4e3827;">React 載入失敗，請檢查網路連線或使用無痕分頁重新整理。</div>';
+      throw new Error('React UMD not loaded');
+    }
+
+    const { useState, useMemo, useEffect, useRef } = window.React;
+    const h = window.React.createElement;
+    const STORAGE_KEY = 'one_beauty_salon_v1';
+
+    const todayStr = () => {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    };
+    const currentMonthStr = () => todayStr().slice(0, 7);
+    const formatDateLabel = (s) => (s ? s.replace(/-/g, '/') : '');
+    const timeToMinutes = (t) => {
+      if (!t) return 540;
+      const [hh, mm] = t.split(':').map(Number);
+      return hh * 60 + mm;
+    };
+    const minutesToTime = (mins) => {
+      const c = Math.max(540, Math.min(1320, mins));
+      return `${String(Math.floor(c / 60)).padStart(2, '0')}:${String(c % 60).padStart(2, '0')}`;
+    };
+    const TIME_OPTIONS = [];
+    for (let m = 540; m <= 1320; m += 30) TIME_OPTIONS.push(minutesToTime(m));
+
+    const MACARON_COLORS = ['#FDE2E4', '#E2ECE9', '#FFF1E6', '#DFE7FD', '#F0EFEB', '#FAD2E1', '#CDDAFD', '#BEE1E6'];
+    const getCustomerColor = (name) => {
+      if (!name) return MACARON_COLORS[0];
+      let hash = 0;
+      for (let i = 0; i < name.length; i += 1) hash = name.charCodeAt(i) + ((hash << 5) - hash);
+      return MACARON_COLORS[Math.abs(hash) % MACARON_COLORS.length];
+    };
+
+    const DEFAULT_EMPLOYEES = [
+      { id: 'emp_1', name: '萱萱', role: 'admin', password: '1111', color: '#D4A373', baseSalary: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
+      { id: 'emp_2', name: '婷婷', role: 'admin', password: '2222', color: '#A3B18A', baseSalary: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
+      { id: 'emp_3', name: '慈慈', role: 'designer', password: '3333', color: '#E5989B', baseSalary: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [{ keyword: '霧眉', rate: 60 }], showInCalendar: true },
+    ];
+    const DEFAULT_SERVICES = [
+      { id: 'srv_1', category: '美甲', name: '單色凝膠美甲', price: 1200, duration: 90, isProduct: false },
+      { id: 'srv_2', category: '美甲', name: '造型凝膠美甲', price: 1800, duration: 120, isProduct: false },
+      { id: 'srv_3', category: '美甲', name: '卸甲續作', price: 300, duration: 30, isProduct: false },
+      { id: 'srv_4', category: '美睫', name: '自然款美睫', price: 1500, duration: 90, isProduct: false },
+      { id: 'srv_5', category: '紋繡', name: '柔霧眉', price: 6800, duration: 180, isProduct: false },
+      { id: 'prd_1', category: '產品', name: '指緣油', price: 380, duration: 0, isProduct: true },
+      { id: 'prd_2', category: '產品', name: '護手霜', price: 580, duration: 0, isProduct: true },
+    ];
+    const DEFAULT_CUSTOMERS = [
+      { id: 'cus_1', name: '林小美', phone: '0912345678', wallet: 3000, notes: '偏好奶茶色系' },
+      { id: 'cus_2', name: '陳雅婷', phone: '0923456789', wallet: 1200, notes: '皮膚較敏感' },
+    ];
+    const DEFAULT_TOPUP_PLANS = [
+      { id: 'tp_1', amount: 3000, bonus: 300 },
+      { id: 'tp_2', amount: 5000, bonus: 600 },
+      { id: 'tp_3', amount: 10000, bonus: 1500 },
+    ];
+    const DEFAULT_PROMO = { enabled: false, name: '過年檔期 6 抽', startDate: '2026-01-20', endDate: '2026-02-05', rate: 60 };
+    const DEFAULT_STORE_BONUS = { enabled: true, threshold: 100000, bonusRate: 5 };
+    const DEFAULT_PERSONAL_BONUS = {
+      enabled: true,
+      tiers: [
+        { threshold: 80000, bonus: 2000 },
+        { threshold: 90000, bonus: 3000 },
+        { threshold: 100000, bonus: 4000 },
+        { threshold: 110000, bonus: 5000 },
+      ],
+      extraStep: 10000,
+      extraBonus: 1000,
+    };
+
+    const firebaseConfig = {
+      apiKey: 'AIzaSyA-eKGwQWtux23KShTusyk3_U5NPcNW5rk',
+      authDomain: 'one-beauty-salon-26438.firebaseapp.com',
+      projectId: 'one-beauty-salon-26438',
+      storageBucket: 'one-beauty-salon-26438.firebasestorage.app',
+      messagingSenderId: '173603038829',
+      appId: '1:173603038829:web:14d9acfb2d7af6f4288164',
+    };
+
+    let db = null;
+    try {
+      const app = initializeApp(firebaseConfig);
+      db = getFirestore(app);
+    } catch (_) {
+      db = null;
+    }
+    const CLOUD_DOC_REF = db ? doc(db, 'salon_data', 'main') : null;
+
+    function loadInitial() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function calcEmpStats(emp, checkouts, promo, storeBonus, personalBonus) {
+      let sales = 0;
+      let commission = 0;
+      let designatedCount = 0;
+      let designatedSales = 0;
+      let designatedCommission = 0;
+      let nonDesignatedCount = 0;
+      let nonDesignatedSales = 0;
+      let nonDesignatedCommission = 0;
+      let specialCount = 0;
+      let specialCommission = 0;
+      let promoCount = 0;
+      let promoCommission = 0;
+
+      const storeTotal = checkouts.reduce(
+        (s, c) => s + (c.items || []).filter((i) => !i.isProduct).reduce((x, i) => x + Number(i.price || 0), 0),
+        0
+      );
+
+      checkouts.forEach((c) => {
+        const inPromo = Boolean(promo?.enabled && c.date >= promo.startDate && c.date <= promo.endDate);
+        (c.items || []).forEach((it) => {
+          if (it.isProduct || it.designerId !== emp.id) return;
+          const price = Number(it.price || 0);
+          sales += price;
+          let rate = it.isDesignated ? Number(emp.designatedRate || 0) : Number(emp.nonDesignatedRate || 0);
+          const special = (emp.specialRates || []).find((sr) => (it.serviceName || '').includes(sr.keyword));
+          if (special) rate = Number(special.rate || 0);
+          if (inPromo) rate = Number(promo.rate || rate);
+          const amt = Math.round((price * rate) / 100);
+          commission += amt;
+
+          if (inPromo) {
+            promoCount += 1;
+            promoCommission += amt;
+          } else if (special) {
+            specialCount += 1;
+            specialCommission += amt;
+          } else if (it.isDesignated) {
+            designatedCount += 1;
+            designatedSales += price;
+            designatedCommission += amt;
+          } else {
+            nonDesignatedCount += 1;
+            nonDesignatedSales += price;
+            nonDesignatedCommission += amt;
+          }
+        });
+      });
+
+      const storeBonusTriggered = Boolean(storeBonus?.enabled && storeTotal >= Number(storeBonus.threshold || 0));
+      const storeBonusAmt = storeBonusTriggered ? Math.round((sales * Number(storeBonus.bonusRate || 0)) / 100) : 0;
+
+      let personalBonusAmt = 0;
+      let personalTierLabel = '未達標';
+      if (personalBonus?.enabled) {
+        const sorted = [...(personalBonus.tiers || [])].sort((a, b) => b.threshold - a.threshold);
+        const matched = sorted.find((t) => sales >= t.threshold);
+        if (matched) {
+          personalBonusAmt = Number(matched.bonus || 0);
+          personalTierLabel = `滿 $${matched.threshold}`;
+          const maxTier = sorted[0];
+          if (sales > maxTier.threshold && personalBonus.extraStep > 0) {
+            const steps = Math.floor((sales - maxTier.threshold) / personalBonus.extraStep);
+            personalBonusAmt += steps * Number(personalBonus.extraBonus || 0);
+            if (steps > 0) personalTierLabel += ` + 超額 ${steps} 階`;
+          }
+        }
+      }
+
+      return {
+        sales, commission,
+        designatedCount, designatedSales, designatedCommission,
+        nonDesignatedCount, nonDesignatedSales, nonDesignatedCommission,
+        specialCount, specialCommission,
+        promoCount, promoCommission,
+        storeTotal, storeBonusTriggered, storeBonusAmt,
+        personalBonusAmt, personalTierLabel,
+        totalPay: Number(emp.baseSalary || 0) + commission + storeBonusAmt + personalBonusAmt,
+      };
+    }
+
+    function LoginView({ employees, selectedId, password, error, onSelectId, onChangePassword, onSubmit }) {
+      return h('div', { className: 'min-h-screen bg-[#f7f2ec] flex items-center justify-center p-4' },
+        h('form', { onSubmit, className: 'bg-white w-full max-w-sm rounded-3xl p-6 shadow-xl border border-[#e6dcd0] space-y-5' },
+          h('div', { className: 'text-center space-y-2' },
+            h('div', { className: 'w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-[#8c6b4f] to-[#c4a484] text-white font-black text-xl flex items-center justify-center shadow' }, 'OB'),
+            h('h1', { className: 'font-black text-lg text-[#4e3827]' }, 'ONE BEAUTY SALON'),
+            h('p', { className: 'text-xs font-bold text-[#9c826b]' }, '請選擇人員並輸入密碼登入')
+          ),
+          h('div', { className: 'space-y-3' },
+            h('div', null,
+              h('label', { className: 'text-xs font-bold text-[#6e5540]' }, '人員'),
+              h('select', { value: selectedId, onChange: (e) => onSelectId(e.target.value), className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2.5 text-sm font-bold bg-[#faf6f0]' },
+                employees.map((e) => h('option', { key: e.id, value: e.id }, `${e.name}（${e.role === 'admin' ? '管理者' : '設計師'}）`))
+              )
+            ),
+            h('div', null,
+              h('label', { className: 'text-xs font-bold text-[#6e5540]' }, '密碼'),
+              h('input', { type: 'password', value: password, onChange: (e) => onChangePassword(e.target.value), placeholder: '輸入密碼', className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2.5 text-sm font-bold' })
+            ),
+            error && h('p', { className: 'text-xs font-bold text-red-500 text-center' }, error)
+          ),
+          h('button', { type: 'submit', className: 'w-full py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black text-sm shadow' }, '登入系統')
+        )
+      );
+    }
+
+    function PersonalCalendarView({ date, setDate, employees, appointments, daysOff, onEdit }) {
+      const isStoreClosed = daysOff.some((d) => d.date === date && d.type === 'store_closed');
+      const dayApts = appointments.filter((a) => a.date === date);
+      const hours = [];
+      for (let i = 9; i <= 22; i += 1) hours.push(i);
+      const rowH = 56;
+      const colPct = employees.length > 0 ? 100 / employees.length : 100;
+
+      return h('div', { className: 'space-y-3' },
+        h('div', { className: 'bg-white p-3 rounded-2xl border border-[#e6dcd0] flex items-center justify-between gap-2' },
+          h('span', { className: 'font-black text-sm' }, formatDateLabel(date)),
+          h('input', { type: 'date', value: date, onChange: (e) => setDate(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 text-xs font-bold' })
+        ),
+        isStoreClosed && h('div', { className: 'p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-xs font-black text-center' }, '今日全店公休'),
+        h('div', { className: 'bg-white rounded-2xl border border-[#e6dcd0] overflow-x-auto' },
+          h('div', { className: 'min-w-[540px]' },
+            h('div', { className: 'flex border-b border-[#e6dcd0] bg-[#faf6f0]' },
+              h('div', { className: 'w-16 shrink-0 p-2 text-[11px] font-bold text-center text-[#9c826b]' }, '時間'),
+              employees.map((e) => {
+                const off = daysOff.find((d) => d.date === date && d.employeeId === e.id);
+                return h('div', { key: e.id, className: 'flex-1 p-2 text-center border-l border-[#f0e8de] text-xs font-black' },
+                  h('span', { className: 'inline-block w-2.5 h-2.5 rounded-full mr-1.5', style: { backgroundColor: e.color } }),
+                  e.name,
+                  off && h('div', { className: 'text-[10px] text-orange-600 mt-0.5' }, off.type === 'annual' ? '特休' : '排休')
+                );
+              })
+            ),
+            h('div', { className: 'relative', style: { height: `${hours.length * rowH}px` } },
+              hours.map((hr, idx) =>
+                h('div', { key: hr, className: 'flex border-b border-[#f5efe8]', style: { position: 'absolute', top: `${idx * rowH}px`, left: 0, right: 0, height: `${rowH}px` } },
+                  h('div', { className: 'w-16 shrink-0 text-[10px] font-bold text-[#9c826b] text-center pt-1' }, `${String(hr).padStart(2, '0')}:00`),
+                  employees.map((e) => h('div', { key: e.id, className: 'flex-1 border-l border-[#f5efe8]' }))
+                )
+              ),
+              dayApts.map((apt) => {
+                const sM = timeToMinutes(apt.startTime);
+                const eM = Math.max(sM + 30, timeToMinutes(apt.endTime));
+                const topPx = ((sM - 540) / 60) * rowH;
+                const heightPx = ((eM - sM) / 60) * rowH;
+                const isCompleted = apt.status === 'completed';
+                const grouped = {};
+                const listItems = Array.isArray(apt.items) && apt.items.length > 0 ? apt.items : [apt];
+                listItems.forEach((it) => {
+                  if (it.isProduct) return;
+                  const dId = it.designerId || apt.designerId;
+                  if (!grouped[dId]) grouped[dId] = { services: [], isDesignated: false };
+                  grouped[dId].services.push(it.serviceName);
+                  if (it.isDesignated) grouped[dId].isDesignated = true;
+                });
+                return Object.entries(grouped).map(([dId, info]) => {
+                  const idx = employees.findIndex((e) => e.id === dId);
+                  if (idx === -1) return null;
+                  return h('button', {
+                    key: `${apt.id}_${dId}`,
+                    type: 'button',
+                    onClick: () => onEdit(apt),
+                    className: `absolute rounded-xl p-1.5 text-left border overflow-hidden shadow-sm ${isCompleted ? 'border-emerald-400 opacity-75' : 'border-black/5 hover:shadow-md'}`,
+                    style: {
+                      top: `${topPx + 2}px`,
+                      height: `${heightPx - 4}px`,
+                      left: `calc(64px + (100% - 64px) * ${(idx * colPct) / 100} + 4px)`,
+                      width: `calc((100% - 64px) * ${colPct / 100} - 8px)`,
+                      backgroundColor: getCustomerColor(apt.customerName),
+                    },
+                  },
+                    h('div', { className: 'text-[10px] font-black truncate flex items-center justify-between gap-1' },
+                      h('span', null, `${apt.startTime}-${apt.endTime}`),
+                      isCompleted && h('span', { className: 'text-[9px] px-1 rounded bg-emerald-600 text-white shrink-0' }, '已結帳')
+                    ),
+                    h('div', { className: 'text-xs font-black truncate text-[#3a281b]' }, apt.customerName),
+                    h('div', { className: 'text-[10px] font-bold truncate text-[#6e5540]' }, `${info.services.join('、')}${info.isDesignated ? ' (指)' : ''}`)
+                  );
+                });
+              })
+            )
+          )
+        )
+      );
+    }
+
+    function MonthCalendarView({ selectedDate, setSelectedDate, employees, appointments, daysOff, setDaysOff, currentUser, onEdit }) {
+      const [month, setMonth] = useState(selectedDate.slice(0, 7));
+      const [markEnabled, setMarkEnabled] = useState(false);
+      const [markMode, setMarkMode] = useState('off');
+      const [y, m] = month.split('-').map(Number);
+      const firstDay = new Date(y, m - 1, 1).getDay();
+      const daysInMonth = new Date(y, m, 0).getDate();
+      const cells = [];
+      for (let i = 0; i < firstDay; i += 1) cells.push(null);
+      for (let d = 1; d <= daysInMonth; d += 1) cells.push(`${month}-${String(d).padStart(2, '0')}`);
+
+      const toggleOff = (dateStr) => {
+        if (!markEnabled) return;
+        if (markMode === 'store_closed') {
+          if (currentUser.role !== 'admin') return;
+          setDaysOff((prev) => {
+            const exists = prev.find((o) => o.date === dateStr && o.type === 'store_closed');
+            return exists ? prev.filter((o) => o.id !== exists.id) : [...prev, { id: `off_${Date.now()}`, date: dateStr, type: 'store_closed' }];
+          });
+        } else {
+          setDaysOff((prev) => {
+            const exists = prev.find((o) => o.date === dateStr && o.employeeId === currentUser.id);
+            return exists ? prev.filter((o) => o.id !== exists.id) : [...prev, { id: `off_${Date.now()}`, date: dateStr, employeeId: currentUser.id, type: markMode }];
+          });
+        }
+      };
+
+      return h('div', { className: 'space-y-3' },
+        h('div', { className: 'bg-white p-3 rounded-2xl border border-[#e6dcd0] flex flex-wrap items-center justify-between gap-2 text-xs font-bold' },
+          h('input', { type: 'month', value: month, onChange: (e) => setMonth(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 font-bold' }),
+          h('div', { className: 'flex items-center gap-2 flex-wrap' },
+            h('label', { className: 'flex items-center gap-1.5 cursor-pointer' },
+              h('input', { type: 'checkbox', checked: markEnabled, onChange: (e) => setMarkEnabled(e.target.checked) }),
+              '開啟休假標記'
+            ),
+            markEnabled && h('button', { type: 'button', onClick: () => setMarkMode('off'), className: `px-2 py-1 rounded-lg ${markMode === 'off' ? 'bg-orange-500 text-white' : 'bg-[#faf6f0]'}` }, '排休'),
+            markEnabled && h('button', { type: 'button', onClick: () => setMarkMode('annual'), className: `px-2 py-1 rounded-lg ${markMode === 'annual' ? 'bg-blue-500 text-white' : 'bg-[#faf6f0]'}` }, '特休'),
+            markEnabled && currentUser.role === 'admin' && h('button', { type: 'button', onClick: () => setMarkMode('store_closed'), className: `px-2 py-1 rounded-lg ${markMode === 'store_closed' ? 'bg-red-500 text-white' : 'bg-[#faf6f0]'}` }, '全店公休')
+          )
+        ),
+        h('div', { className: 'bg-white rounded-2xl border border-[#e6dcd0] overflow-x-auto' },
+          h('div', { className: 'min-w-[680px] grid grid-cols-7 border-b border-[#e6dcd0] bg-[#faf6f0] text-center text-xs font-black py-2' },
+            ['日', '一', '二', '三', '四', '五', '六'].map((d) => h('div', { key: d }, d))
+          ),
+          h('div', { className: 'min-w-[680px] grid grid-cols-7' },
+            cells.map((dateStr, idx) => {
+              if (!dateStr) return h('div', { key: `e_${idx}`, className: 'min-h-[108px] border-r border-b border-[#f0e8de] bg-[#fcfaf7]' });
+              const dayApts = appointments
+                .filter((a) => a.date === dateStr)
+                .sort((a, b) => a.startTime.localeCompare(b.startTime));
+              const isClosed = daysOff.some((o) => o.date === dateStr && o.type === 'store_closed');
+              const empOffs = daysOff.filter((o) => o.date === dateStr && o.type !== 'store_closed');
+
+              return h('div', {
+                key: dateStr,
+                onClick: () => {
+                  setSelectedDate(dateStr);
+                  toggleOff(dateStr);
+                },
+                className: `min-h-[108px] p-1.5 border-r border-b border-[#f0e8de] cursor-pointer ${selectedDate === dateStr ? 'bg-[#faf6f0]' : ''} ${isClosed ? 'bg-red-50/40' : ''}`,
+              },
+                h('div', { className: 'flex items-center justify-between' },
+                  h('span', { className: 'text-xs font-black' }, String(Number(dateStr.slice(8)))),
+                  isClosed && h('span', { className: 'text-[9px] font-black text-red-600 bg-red-100 px-1 rounded' }, '公休')
+                ),
+                empOffs.map((o) => {
+                  const emp = employees.find((e) => e.id === o.employeeId);
+                  return h('div', { key: o.id, className: 'text-[10px] font-bold text-orange-600 bg-orange-50 rounded px-1 mt-0.5' }, `${emp?.name || ''} ${o.type === 'annual' ? '特休' : '排休'}`);
+                }),
+                dayApts.map((a) => {
+                  const isCompleted = a.status === 'completed';
+                  const designerText = Array.isArray(a.items) && a.items.length > 0
+                    ? Array.from(
+                        new Map(
+                          a.items
+                            .filter((it) => !it.isProduct)
+                            .map((it) => {
+                              const emp = employees.find((e) => e.id === (it.designerId || a.designerId));
+                              return [it.designerId || a.designerId, `${emp?.name || ''}${it.isDesignated ? '·指' : ''}`];
+                            })
+                        ).values()
+                      ).filter(Boolean).join('、')
+                    : (() => {
+                        const emp = employees.find((e) => e.id === a.designerId);
+                        return emp ? `${emp.name}${a.isDesignated ? '·指' : ''}` : '';
+                      })();
+
+                  return h('div', {
+                    key: a.id,
+                    onClick: (e) => { e.stopPropagation(); onEdit(a); },
+                    className: `rounded-lg px-1.5 py-0.5 text-[10px] font-bold mt-1 ${isCompleted ? 'opacity-75 border border-emerald-500' : ''}`,
+                    style: { backgroundColor: getCustomerColor(a.customerName) },
+                  },
+                    h('div', { className: 'flex items-center justify-between gap-1 truncate' },
+                      h('span', { className: 'truncate' }, `${a.startTime} ${a.customerName}`),
+                      isCompleted && h('span', { className: 'text-[9px] px-1 rounded bg-emerald-600 text-white font-black shrink-0' }, '✓已結')
+                    ),
+                    designerText && h('div', { className: 'text-[9px] text-[#6e5540] truncate' }, designerText)
+                  );
+                })
+              );
+            })
+          )
+        )
+      );
+    }
+
+    function DailyView({ date, setDate, employees, appointments, customers, checkouts, onEdit, onCheckout }) {
+      const [viewingCustomerName, setViewingCustomerName] = useState(null);
+      const dayApts = appointments.filter((a) => a.date === date).sort((a, b) => a.startTime.localeCompare(b.startTime));
+      return h('div', { className: 'space-y-3' },
+        h('div', { className: 'bg-white p-3 rounded-2xl border border-[#e6dcd0] flex items-center justify-between' },
+          h('span', { className: 'font-black text-sm' }, `${formatDateLabel(date)}（共 ${dayApts.length} 筆）`),
+          h('input', { type: 'date', value: date, onChange: (e) => setDate(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 text-xs font-bold' })
+        ),
+        dayApts.length === 0
+          ? h('div', { className: 'bg-white rounded-2xl p-8 text-center text-xs font-bold text-[#9c826b] border border-[#e6dcd0]' }, '本日尚無預約紀錄')
+          : dayApts.map((a) => {
+              const emp = employees.find((e) => e.id === a.designerId);
+              const cus = customers.find((c) => c.name === a.customerName);
+              const isCompleted = a.status === 'completed';
+              return h('div', { key: a.id, className: `bg-white rounded-2xl p-4 border flex flex-wrap items-center justify-between gap-3 text-xs font-bold ${isCompleted ? 'border-emerald-200 bg-emerald-50/30' : 'border-[#e6dcd0]'}` },
+                h('div', { className: 'space-y-1' },
+                  h('div', { className: 'font-black text-sm flex flex-wrap items-center gap-2' },
+                    h('span', null, `${a.startTime} - ${a.endTime} ·`),
+                    h('button', { type: 'button', onClick: () => setViewingCustomerName(a.customerName), className: 'text-[#8c6b4f] underline' }, a.customerName),
+                    cus && h('span', { className: 'px-2 py-0.5 rounded-full bg-[#faf6f0] border border-[#e6dcd0] text-[#8c6b4f] text-[10px] font-black' }, `儲值 $${cus.wallet || 0}`),
+                    isCompleted && h('span', { className: 'px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-black' }, '✓ 已結帳')
+                  ),
+                  h('div', { className: 'text-[#6e5540]' }, `${a.serviceName}（${emp?.name || '未指定'}${a.isDesignated ? '·指' : ''}）`)
+                ),
+                h('div', { className: 'flex gap-2' },
+                  h('button', { type: 'button', onClick: () => setViewingCustomerName(a.customerName), className: 'px-3 py-1.5 rounded-xl bg-[#e8f0fe] text-[#3b5998] font-black' }, '顧客紀錄'),
+                  h('button', { type: 'button', onClick: () => onEdit(a), className: 'px-3 py-1.5 rounded-xl border border-[#e0d5c8] bg-white' }, isCompleted ? '檢視' : '編輯'),
+                  !isCompleted && h('button', { type: 'button', onClick: () => onCheckout(a), className: 'px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-black' }, '前往結帳')
+                )
+              );
+            }),
+        viewingCustomerName && (() => {
+          const cus = customers.find((c) => c.name === viewingCustomerName);
+          const records = checkouts.filter((chk) => chk.customerName === viewingCustomerName).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+          return h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+            h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-lg max-h-[85vh] overflow-y-auto space-y-3 text-xs font-bold border border-[#e6dcd0]' },
+              h('div', { className: 'flex justify-between items-center border-b border-[#f0e8de] pb-2' },
+                h('div', { className: 'font-black text-sm' }, `顧客資料與消費紀錄 — ${viewingCustomerName}`),
+                h('button', { type: 'button', onClick: () => setViewingCustomerName(null) }, '✕')
+              ),
+              h('div', { className: 'p-3 rounded-xl bg-[#faf6f0] flex justify-between' },
+                h('span', null, '儲值餘額'),
+                h('span', { className: 'text-emerald-700 font-black text-sm' }, `$${cus?.wallet || 0}`)
+              ),
+              cus?.notes && h('div', { className: 'p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[#6e5540]' }, `備註：${cus.notes}`),
+              records.length === 0
+                ? h('div', { className: 'py-8 text-center text-[#9c826b]' }, '目前尚無過往結帳消費紀錄')
+                : records.map((r) => h('div', { key: r.id, className: 'p-3 rounded-xl border border-[#e6dcd0] bg-[#fcfaf7] space-y-1' },
+                    h('div', { className: 'flex justify-between font-black text-sm' }, h('span', null, r.date), h('span', { className: 'text-[#8c6b4f]' }, `$${r.total}`)),
+                    (r.items || []).map((it, idx) => h('div', { key: it.id || idx, className: 'flex justify-between' }, h('span', null, it.serviceName), h('span', null, `$${it.price}`)))
+                  )),
+              h('button', { type: 'button', onClick: () => setViewingCustomerName(null), className: 'w-full py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '關閉')
+            )
+          );
+        })()
+      );
+    }
+
+    function AppointmentModal({ initialDate, apt, employees, allEmployees, services, customers, setCustomers, onClose, onSave, onDelete, onGoCheckout }) {
+      const isCompleted = apt?.status === 'completed';
+      const [customerName, setCustomerName] = useState(apt?.customerName || '');
+      const [customerPhone, setCustomerPhone] = useState(apt?.customerPhone || '');
+      const [searchQuery, setSearchQuery] = useState('');
+      const [date, setDate] = useState(apt?.date || initialDate);
+      const [startTime, setStartTime] = useState(apt?.startTime || '10:30');
+      const [endTime, setEndTime] = useState(apt?.endTime || '12:00');
+      const [notes, setNotes] = useState(apt?.notes || '');
+      const [items, setItems] = useState(() => {
+        if (Array.isArray(apt?.items) && apt.items.length > 0) return apt.items;
+        const firstSrv = services.find((s) => !s.isProduct) || services[0];
+        return [{
+          id: `it_${Date.now()}`,
+          serviceName: apt?.serviceName || firstSrv?.name || '單色凝膠美甲',
+          price: apt?.price ?? firstSrv?.price ?? 1200,
+          designerId: apt?.designerId || employees[0]?.id || '',
+          isDesignated: apt?.isDesignated ?? true,
+          isProduct: Boolean(firstSrv?.isProduct),
+        }];
+      });
+
+      const matchedCustomers = searchQuery.trim()
+        ? customers.filter((c) => c.name.includes(searchQuery.trim()) || (c.phone || '').includes(searchQuery.trim()))
+        : [];
+
+      const selectableEmployees = useMemo(() => {
+        const base = [...employees];
+        const usedIds = new Set(items.map((i) => i.designerId).filter(Boolean));
+        usedIds.forEach((id) => {
+          if (!base.some((e) => e.id === id)) {
+            const old = allEmployees.find((e) => e.id === id);
+            if (old) base.push({ ...old, _hidden: true });
+          }
+        });
+        return base;
+      }, [employees, allEmployees, items]);
+
+      const updateItem = (idx, patch) => setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
+      const addItem = () => {
+        const firstSrv = services.find((s) => !s.isProduct) || services[0];
+        setItems((prev) => [
+          ...prev,
+          {
+            id: `it_${Date.now()}_${prev.length}`,
+            serviceName: firstSrv?.name || '',
+            price: firstSrv?.price ?? 0,
+            designerId: employees[0]?.id || '',
+            isDesignated: true,
+            isProduct: Boolean(firstSrv?.isProduct),
+          },
+        ]);
+      };
+
+      const build = () => {
+        const name = customerName.trim();
+        if (name && !customers.some((c) => c.name === name)) {
+          setCustomers((p) => [...p, { id: `cus_${Date.now()}`, name, phone: customerPhone.trim(), wallet: 0, notes: '' }]);
+        }
+        const first = items[0] || {};
+        return {
+          id: apt?.id || `apt_${Date.now()}`,
+          date, startTime, endTime,
+          customerName: name,
+          customerPhone: customerPhone.trim(),
+          designerId: first.designerId || employees[0]?.id || '',
+          serviceName: items.map((i) => i.serviceName).filter(Boolean).join('、'),
+          price: items.reduce((s, i) => s + Number(i.price || 0), 0),
+          isDesignated: Boolean(first.isDesignated),
+          status: apt?.status || 'scheduled',
+          notes: notes.trim(),
+          items,
+        };
+      };
+
+      return h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3' },
+        h('div', { className: 'bg-white rounded-3xl w-full max-w-lg max-h-[92vh] overflow-y-auto shadow-2xl border border-[#e6dcd0]' },
+          h('div', { className: 'p-4 border-b border-[#f0e8de] flex justify-between items-center sticky top-0 bg-white z-10' },
+            h('h3', { className: 'font-black text-base' }, isCompleted ? '預約明細（已結帳）' : apt ? '編輯預約' : '新增預約'),
+            h('button', { type: 'button', onClick: onClose }, '✕')
+          ),
+          h('div', { className: 'p-4 space-y-4 text-xs font-bold' },
+            isCompleted && h('div', { className: 'p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-center font-black' }, '此筆預約已完成結帳，僅供檢視'),
+            h('fieldset', { disabled: isCompleted, className: 'space-y-3' },
+              !isCompleted && h('div', { className: 'relative' },
+                h('label', { className: 'text-[#6e5540]' }, '智慧搜尋顧客（輸入姓名或電話）'),
+                h('input', { value: searchQuery, onChange: (e) => setSearchQuery(e.target.value), placeholder: '搜尋既有顧客...', className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' }),
+                matchedCustomers.length > 0 && h('div', { className: 'absolute z-20 left-0 right-0 mt-1 bg-white border border-[#e0d5c8] rounded-xl shadow-lg max-h-36 overflow-y-auto' },
+                  matchedCustomers.map((c) => h('button', {
+                    key: c.id,
+                    type: 'button',
+                    onClick: () => { setCustomerName(c.name); setCustomerPhone(c.phone || ''); setSearchQuery(''); },
+                    className: 'w-full text-left px-3 py-2 hover:bg-[#faf6f0] flex justify-between',
+                  }, h('span', null, c.name), h('span', { className: 'text-[#9c826b]' }, c.phone || '')))
+                )
+              ),
+              h('div', { className: 'grid grid-cols-2 gap-2' },
+                h('div', null, h('label', { className: 'text-[#6e5540]' }, '顧客姓名'), h('input', { value: customerName, onChange: (e) => setCustomerName(e.target.value), className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' })),
+                h('div', null, h('label', { className: 'text-[#6e5540]' }, '聯絡電話'), h('input', { value: customerPhone, onChange: (e) => setCustomerPhone(e.target.value), className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' }))
+              ),
+              h('div', { className: 'grid grid-cols-3 gap-2' },
+                h('input', { type: 'date', value: date, onChange: (e) => setDate(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }),
+                h('select', { value: startTime, onChange: (e) => setStartTime(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }, TIME_OPTIONS.map((t) => h('option', { key: t, value: t }, t))),
+                h('select', { value: endTime, onChange: (e) => setEndTime(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }, TIME_OPTIONS.map((t) => h('option', { key: t, value: t }, t)))
+              ),
+              h('div', { className: 'space-y-2' },
+                h('div', { className: 'flex items-center justify-between' },
+                  h('span', { className: 'text-[#6e5540]' }, `預約項目與設計師（共 ${items.length} 項）`),
+                  !isCompleted && h('button', { type: 'button', onClick: addItem, className: 'px-2.5 py-1 rounded-lg bg-[#faf6f0] border border-[#e0d5c8] text-[#8c6b4f] font-black' }, '+ 新增項目')
+                ),
+                items.map((it, idx) => h('div', { key: it.id || idx, className: 'p-2.5 rounded-xl bg-[#faf6f0] border border-[#e6dcd0] space-y-2' },
+                  h('div', { className: 'flex gap-2 items-center' },
+                    h('select', {
+                      value: it.serviceName,
+                      onChange: (e) => {
+                        const srv = services.find((s) => s.name === e.target.value);
+                        updateItem(idx, { serviceName: e.target.value, price: srv?.price ?? it.price, isProduct: Boolean(srv?.isProduct) });
+                        if (srv && !srv.isProduct && idx === 0 && srv.duration) setEndTime(minutesToTime(timeToMinutes(startTime) + srv.duration));
+                      },
+                      className: 'flex-1 rounded-lg border bg-white px-2 py-1.5',
+                    }, services.map((s) => h('option', { key: s.id, value: s.name }, `[${s.isProduct ? '產品' : (s.category || '未分類')}] ${s.name}（$${s.price}）`))),
+                    items.length > 1 && !isCompleted && h('button', { type: 'button', onClick: () => setItems((p) => p.filter((_, i) => i !== idx)), className: 'text-red-500 px-1' }, '×')
+                  ),
+                  h('div', { className: 'flex gap-2 items-center' },
+                    h('select', { value: it.designerId, onChange: (e) => updateItem(idx, { designerId: e.target.value }), className: 'flex-1 rounded-lg border bg-white px-2 py-1.5' },
+                      selectableEmployees.map((e) => h('option', { key: e.id, value: e.id }, `${e.name}${e._hidden ? '（已隱藏）' : ''}`))
+                    ),
+                    h('label', { className: 'flex items-center gap-1' },
+                      h('input', { type: 'checkbox', checked: Boolean(it.isDesignated), onChange: (e) => updateItem(idx, { isDesignated: e.target.checked }) }),
+                      '指定'
+                    ),
+                    h('input', { type: 'number', value: it.price, onChange: (e) => updateItem(idx, { price: Number(e.target.value) }), className: 'w-20 rounded-lg border bg-white px-2 py-1.5 text-right' })
+                  )
+                ))
+              ),
+              h('input', { value: notes, onChange: (e) => setNotes(e.target.value), placeholder: '備註...', className: 'w-full rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' })
+            ),
+            h('div', { className: 'flex gap-2 pt-2' },
+              isCompleted
+                ? h('button', { type: 'button', onClick: onClose, className: 'flex-1 py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black text-sm' }, '關閉')
+                : [
+                    apt && h('button', { key: 'go', type: 'button', onClick: () => onGoCheckout(build()), className: 'px-3 py-2.5 rounded-xl bg-emerald-600 text-white font-black' }, '前往結帳'),
+                    apt && h('button', { key: 'del', type: 'button', onClick: () => onDelete(apt.id), className: 'px-3 py-2.5 rounded-xl bg-red-50 text-red-600 font-black' }, '刪除'),
+                    h('button', { key: 'save', type: 'button', onClick: () => customerName.trim() && onSave(build()), className: 'flex-1 py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black text-sm shadow' }, '儲存預約'),
+                  ]
+            )
+          )
+        )
+      );
+    }
+
+    function CheckoutView({ date, setDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, isAdmin, onDone }) {
+      const [customerName, setCustomerName] = useState(checkoutApt?.customerName || '');
+      const [items, setItems] = useState(() => checkoutApt?.items || []);
+      const [lineDiscount, setLineDiscount] = useState(false);
+      const [googleDiscount, setGoogleDiscount] = useState(false);
+      const [payments, setPayments] = useState({ cash: 0, linePay: 0, transfer: 0, wallet: 0 });
+      const [notes, setNotes] = useState('');
+      const [addOpen, setAddOpen] = useState(false);
+      const [adjustModal, setAdjustModal] = useState(null);
+
+      const cus = customers.find((c) => c.name === customerName);
+      const subtotal = items.reduce((s, i) => s + Number(i.price || 0), 0);
+      const lineDiscountAmount = lineDiscount ? 200 : 0;
+      const googleDiscountAmount = googleDiscount ? 100 : 0;
+      const total = Math.max(0, subtotal - lineDiscountAmount - googleDiscountAmount);
+      const walletBal = Math.max(0, Number(cus?.wallet || 0));
+
+      const applyWalletBalance = (targetTotal, currentPayments) => {
+        const useWallet = Math.min(walletBal, Math.max(0, Number(targetTotal || 0)));
+        const rest = Math.max(0, Number(targetTotal || 0) - useWallet);
+        const otherSum = Number(currentPayments?.linePay || 0) + Number(currentPayments?.transfer || 0);
+        if (otherSum > 0 && otherSum <= rest) {
+          return {
+            cash: Math.max(0, rest - otherSum),
+            linePay: Number(currentPayments.linePay || 0),
+            transfer: Number(currentPayments.transfer || 0),
+            wallet: useWallet,
+          };
+        }
+        return { cash: rest, linePay: 0, transfer: 0, wallet: useWallet };
+      };
+
+      useEffect(() => {
+        if (checkoutApt) {
+          const cName = checkoutApt.customerName || '';
+          setCustomerName(cName);
+          const list = Array.isArray(checkoutApt.items) && checkoutApt.items.length > 0
+            ? checkoutApt.items
+            : [{ id: `it_${Date.now()}`, serviceName: checkoutApt.serviceName || '', price: checkoutApt.price || 0, designerId: checkoutApt.designerId || employees[0]?.id || '', isDesignated: Boolean(checkoutApt.isDesignated), isProduct: false }];
+          setItems(list);
+          setLineDiscount(false);
+          setGoogleDiscount(false);
+
+          const matchedCus = customers.find((c) => c.name === cName);
+          const bal = Math.max(0, Number(matchedCus?.wallet || 0));
+          const initSub = list.reduce((s, i) => s + Number(i.price || 0), 0);
+          const useWallet = Math.min(bal, initSub);
+          setPayments({ cash: Math.max(0, initSub - useWallet), linePay: 0, transfer: 0, wallet: useWallet });
+          setNotes(checkoutApt.notes || '');
+        }
+      }, [checkoutApt, employees, customers]);
+
+      const paySum =
+        Number(payments.cash || 0) +
+        Number(payments.linePay || 0) +
+        Number(payments.transfer || 0) +
+        Number(payments.wallet || 0);
+
+      const pending = appointments.filter((a) => a.date === date && a.status !== 'completed');
+      const dayCheckouts = checkouts.filter((c) => c.date === date);
+
+      const complete = () => {
+        if (!customerName.trim() || items.length === 0) return;
+        if (paySum !== total) {
+          alert(`付款總和（$${paySum}）需等於應付金額（$${total}）`);
+          return;
+        }
+        if (Number(payments.wallet || 0) > walletBal) {
+          alert('顧客儲值餘額不足');
+          return;
+        }
+        const rec = {
+          id: `chk_${Date.now()}`,
+          appointmentId: checkoutApt?.id || null,
+          date,
+          customerName: customerName.trim(),
+          items,
+          subtotal,
+          lineDiscountAmount,
+          googleDiscountAmount,
+          total,
+          payments: { cash: Number(payments.cash || 0), linePay: Number(payments.linePay || 0), transfer: Number(payments.transfer || 0), wallet: Number(payments.wallet || 0) },
+          notes: notes.trim(),
+        };
+        setCheckouts((p) => [...p, rec]);
+        if (Number(payments.wallet || 0) > 0 && cus) {
+          setCustomers((p) => p.map((c) => (c.id === cus.id ? { ...c, wallet: Math.max(0, Number(c.wallet || 0) - Number(payments.wallet || 0)) } : c)));
+        }
+        if (checkoutApt?.id) {
+          setAppointments((p) => p.map((a) => (a.id === checkoutApt.id ? { ...a, status: 'completed' } : a)));
+        }
+        setCheckoutApt(null);
+        if (onDone) onDone();
+      };
+
+      const payTotals = dayCheckouts.reduce(
+        (acc, c) => ({
+          cash: acc.cash + Number(c.payments?.cash || 0),
+          linePay: acc.linePay + Number(c.payments?.linePay || 0),
+          transfer: acc.transfer + Number(c.payments?.transfer || 0),
+          wallet: acc.wallet + Number(c.payments?.wallet || 0),
+        }),
+        { cash: 0, linePay: 0, transfer: 0, wallet: 0 }
+      );
+
+      return h('div', { className: 'space-y-4 text-xs font-bold' },
+        h('div', { className: 'bg-white p-3 rounded-2xl border border-[#e6dcd0] flex justify-between items-center' },
+          h('span', { className: 'font-black text-sm' }, '結帳日期'),
+          h('input', { type: 'date', value: date, onChange: (e) => setDate(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5' })
+        ),
+        !checkoutApt && h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('div', { className: 'font-black text-sm' }, `待結帳預約（${pending.length} 筆）`),
+          pending.length === 0
+            ? h('div', { className: 'text-[#9c826b] py-3 text-center' }, '本日待結帳預約已全數完成')
+            : pending.map((a) => h('div', { key: a.id, className: 'p-3 rounded-xl bg-[#faf6f0] border border-[#e6dcd0] flex justify-between items-center' },
+                h('div', null, `${a.startTime} ${a.customerName} · ${a.serviceName} · $${a.price}`),
+                h('button', { type: 'button', onClick: () => setCheckoutApt(a), className: 'px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-black' }, '結帳')
+              ))
+        ),
+        checkoutApt && h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
+          h('div', { className: 'flex flex-wrap justify-between items-center gap-2 border-b border-[#f0e8de] pb-2' },
+            h('div', { className: 'font-black text-sm' }, `結帳單 — ${customerName}（儲值餘額 $${walletBal}）`),
+            h('div', { className: 'flex items-center gap-2' },
+              walletBal > 0 && h('button', {
+                type: 'button',
+                onClick: () => setPayments((prev) => applyWalletBalance(total, prev)),
+                className: 'px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-700 font-black',
+              }, `帶入餘額 ($${Math.min(walletBal, total)})`),
+              h('button', { type: 'button', onClick: () => setCheckoutApt(null), className: 'text-[#9c826b]' }, '返回列表')
+            )
+          ),
+          h('div', { className: 'flex justify-between items-center' },
+            h('span', { className: 'text-[#6e5540]' }, '結帳項目'),
+            h('button', { type: 'button', onClick: () => setAddOpen((v) => !v), className: 'px-2.5 py-1 rounded-lg bg-[#faf6f0] border text-[#8c6b4f]' }, '+ 新增項目')
+          ),
+          addOpen && h('div', { className: 'flex flex-wrap gap-1.5 p-2 rounded-xl bg-[#faf6f0] border' },
+            services.map((s) => h('button', {
+              key: s.id,
+              type: 'button',
+              onClick: () => { setItems((p) => [...p, { id: `it_${Date.now()}_${p.length}`, serviceName: s.name, price: s.price, designerId: employees[0]?.id || '', isDesignated: true, isProduct: Boolean(s.isProduct) }]); setAddOpen(false); },
+              className: 'px-2 py-1 rounded bg-white border text-[11px]',
+            }, `${s.name} ($${s.price})`))
+          ),
+          items.map((it, idx) => h('div', { key: it.id || idx, className: 'flex flex-wrap gap-2 items-center p-2 rounded-xl bg-[#fcfaf7] border' },
+            h('span', { className: 'flex-1 min-w-[90px]' }, it.serviceName),
+            h('select', { value: it.designerId, onChange: (e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, designerId: e.target.value } : x))), className: 'rounded border px-2 py-1 bg-white' },
+              employees.map((e) => h('option', { key: e.id, value: e.id }, e.name))
+            ),
+            h('label', { className: 'flex items-center gap-1' },
+              h('input', { type: 'checkbox', checked: Boolean(it.isDesignated), onChange: (e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, isDesignated: e.target.checked } : x))) }),
+              '指定'
+            ),
+            h('button', {
+              type: 'button',
+              onClick: () => setItems((p) => [...p.slice(0, idx + 1), { ...it, id: `it_split_${Date.now()}`, serviceName: `${it.serviceName}（拆帳）`, price: 0 }, ...p.slice(idx + 1)]),
+              className: 'px-2 py-1 rounded bg-[#e8f0fe] text-[#3b5998]',
+            }, '拆帳'),
+            h('input', { type: 'number', value: it.price, onChange: (e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, price: Number(e.target.value) } : x))), className: 'w-20 rounded border px-2 py-1 text-right bg-white' }),
+            items.length > 1 && h('button', { type: 'button', onClick: () => setItems((p) => p.filter((_, i) => i !== idx)), className: 'text-red-500' }, '×')
+          )),
+          h('div', { className: 'flex flex-wrap gap-3' },
+            h('label', { className: 'flex items-center gap-1.5' },
+              h('input', {
+                type: 'checkbox',
+                checked: lineDiscount,
+                onChange: (e) => {
+                  const next = e.target.checked;
+                  setLineDiscount(next);
+                  const nextTotal = Math.max(0, subtotal - (next ? 200 : 0) - (googleDiscount ? 100 : 0));
+                  setPayments((prev) => applyWalletBalance(nextTotal, prev));
+                },
+              }),
+              'LINE 點數折抵 (-$200)'
+            ),
+            h('label', { className: 'flex items-center gap-1.5' },
+              h('input', {
+                type: 'checkbox',
+                checked: googleDiscount,
+                onChange: (e) => {
+                  const next = e.target.checked;
+                  setGoogleDiscount(next);
+                  const nextTotal = Math.max(0, subtotal - (lineDiscount ? 200 : 0) - (next ? 100 : 0));
+                  setPayments((prev) => applyWalletBalance(nextTotal, prev));
+                },
+              }),
+              'Google 評論折抵 (-$100)'
+            )
+          ),
+          h('div', { className: 'p-3 rounded-xl bg-[#faf6f0] flex justify-between font-black' }, h('span', null, '應付總金額'), h('span', { className: 'text-lg text-[#8c6b4f]' }, `$${total}`)),
+          h('div', { className: 'grid grid-cols-2 md:grid-cols-4 gap-2' },
+            [['cash', '現金'], ['linePay', 'LINE Pay'], ['transfer', '轉帳'], ['wallet', '儲值扣款']].map(([k, label]) =>
+              h('div', { key: k },
+                h('div', { className: 'flex justify-between mb-1' },
+                  h('span', null, label),
+                  h('div', { className: 'flex items-center gap-1.5' },
+                    h('button', {
+                      type: 'button',
+                      onClick: () => {
+                        const otherSum = ['cash', 'linePay', 'transfer', 'wallet']
+                          .filter((x) => x !== k)
+                          .reduce((s, x) => s + Number(payments[x] || 0), 0);
+                        const rem = Math.max(0, total - otherSum);
+                        const val = k === 'wallet' ? Math.min(walletBal, rem) : rem;
+                        setPayments((p) => ({ ...p, [k]: val }));
+                      },
+                      className: 'text-[10px] text-emerald-700 underline',
+                    }, '補差額'),
+                    h('button', {
+                      type: 'button',
+                      onClick: () => setPayments({ cash: 0, linePay: 0, transfer: 0, wallet: 0, [k]: k === 'wallet' ? Math.min(walletBal, total) : total }),
+                      className: 'text-[10px] text-[#8c6b4f] underline',
+                    }, '全額')
+                  )
+                ),
+                h('input', { type: 'number', value: payments[k], onChange: (e) => setPayments((p) => ({ ...p, [k]: Number(e.target.value) })), className: 'w-full rounded-xl border px-2.5 py-1.5 text-right' })
+              )
+            )
+          ),
+          h('input', { value: notes, onChange: (e) => setNotes(e.target.value), placeholder: '結帳備註...', className: 'w-full rounded-xl border px-3 py-2' }),
+          h('button', { type: 'button', onClick: complete, className: 'w-full py-2.5 rounded-xl bg-emerald-600 text-white font-black text-sm shadow' }, `完成結帳（已輸入 $${paySum} / 應付 $${total}）`)
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('div', { className: 'flex flex-wrap justify-between items-center gap-2' },
+            h('span', { className: 'font-black text-sm' }, `當日已結帳明細（${dayCheckouts.length} 筆）`),
+            h('div', { className: 'flex flex-wrap gap-2 text-[11px] text-[#6e5540]' },
+              h('span', null, `現金 $${payTotals.cash}`),
+              h('span', null, `LINE Pay $${payTotals.linePay}`),
+              h('span', null, `轉帳 $${payTotals.transfer}`),
+              h('span', null, `儲值 $${payTotals.wallet}`)
+            )
+          ),
+          dayCheckouts.map((c) => h('div', { key: c.id, className: 'p-3 rounded-xl bg-[#fcfaf7] border flex justify-between items-center' },
+            h('div', { className: 'space-y-1' },
+              h('div', null, `${c.customerName} · ${(c.items || []).map((i) => i.serviceName).join('、')}`),
+              (() => {
+                const p = c.payments || {};
+                const parts = [];
+                if (Number(p.cash || 0) > 0) parts.push(`現金 $${Number(p.cash)}`);
+                if (Number(p.linePay || 0) > 0) parts.push(`LINE Pay $${Number(p.linePay)}`);
+                if (Number(p.transfer || 0) > 0) parts.push(`轉帳 $${Number(p.transfer)}`);
+                if (Number(p.wallet || 0) > 0) parts.push(`儲值 $${Number(p.wallet)}`);
+                return h('div', { className: 'text-[11px] text-[#6e5540]' }, `付款：${parts.length > 0 ? parts.join(' / ') : '未填寫'}`);
+              })(),
+              c.notes && h('div', { className: 'text-[11px] text-[#8c6b4f]' }, `備註：${c.notes}`)
+            ),
+            h('div', { className: 'flex items-center gap-2' },
+              h('span', { className: 'font-black text-[#8c6b4f]' }, `$${c.total}`),
+              isAdmin && h('button', { type: 'button', onClick: () => setAdjustModal({ checkout: c, designerId: c.items?.[0]?.designerId || employees[0]?.id, amount: 0, reason: '' }), className: 'text-[10px] text-[#3b5998] underline' }, '調整業績/退款'),
+              isAdmin && h('button', {
+                type: 'button',
+                onClick: () => {
+                  setCheckouts((p) => p.filter((x) => x.id !== c.id));
+                  if (c.appointmentId) {
+                    setAppointments((p) => p.map((a) => (a.id === c.appointmentId ? { ...a, status: 'scheduled' } : a)));
+                  }
+                  const walletRefund = Number(c.payments?.wallet || 0);
+                  if (walletRefund > 0) {
+                    setCustomers((p) => p.map((cus) => (cus.name === c.customerName ? { ...cus, wallet: Number(cus.wallet || 0) + walletRefund } : cus)));
+                  }
+                },
+                className: 'text-[10px] text-red-500 underline',
+              }, '刪除')
+            )
+          ))
+        ),
+        adjustModal && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
+            h('div', { className: 'font-black text-sm' }, `調整業績 / 退款 — ${adjustModal.checkout.customerName}`),
+            h('select', { value: adjustModal.designerId, onChange: (e) => setAdjustModal({ ...adjustModal, designerId: e.target.value }), className: 'w-full rounded-xl border px-3 py-2' }, employees.map((e) => h('option', { key: e.id, value: e.id }, e.name))),
+            h('input', { type: 'number', value: adjustModal.amount, onChange: (e) => setAdjustModal({ ...adjustModal, amount: Number(e.target.value) }), placeholder: '調整金額（負數為退款）', className: 'w-full rounded-xl border px-3 py-2' }),
+            h('input', { value: adjustModal.reason, onChange: (e) => setAdjustModal({ ...adjustModal, reason: e.target.value }), placeholder: '原因備註', className: 'w-full rounded-xl border px-3 py-2' }),
+            h('div', { className: 'flex gap-2' },
+              h('button', { type: 'button', onClick: () => setAdjustModal(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
+              h('button', {
+                type: 'button',
+                onClick: () => {
+                  const amt = Number(adjustModal.amount || 0);
+                  if (!amt) return;
+                  setCheckouts((prev) =>
+                    prev.map((chk) =>
+                      chk.id === adjustModal.checkout.id
+                        ? {
+                            ...chk,
+                            total: Number(chk.total || 0) + amt,
+                            items: [
+                              ...(chk.items || []),
+                              {
+                                id: `adj_${Date.now()}`,
+                                serviceName: `業績調整/退款${adjustModal.reason ? `(${adjustModal.reason})` : ''}`,
+                                price: amt,
+                                designerId: adjustModal.designerId,
+                                isDesignated: true,
+                                isProduct: false,
+                              },
+                            ],
+                          }
+                        : chk
+                    )
+                  );
+                  setAdjustModal(null);
+                },
+                className: 'flex-1 py-2 rounded-xl bg-[#8c6b4f] text-white font-black',
+              }, '確認調整')
+            )
+          )
+        )
+      );
+    }
+
+    function CustomersView({ customers, setCustomers, checkouts, employees }) {
+      const [query, setQuery] = useState('');
+      const [newName, setNewName] = useState('');
+      const [newPhone, setNewPhone] = useState('');
+      const [editing, setEditing] = useState(null);
+      const [historyCustomer, setHistoryCustomer] = useState(null);
+      const [pendingDelete, setPendingDelete] = useState(null);
+      const list = customers.filter((c) => c.name.includes(query.trim()) || (c.phone || '').includes(query.trim()));
+      return h('div', { className: 'space-y-4 text-xs font-bold' },
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex flex-wrap gap-2' },
+          h('input', { value: newName, onChange: (e) => setNewName(e.target.value), placeholder: '新顧客姓名', className: 'flex-1 min-w-[120px] rounded-xl border px-3 py-2' }),
+          h('input', { value: newPhone, onChange: (e) => setNewPhone(e.target.value), placeholder: '電話', className: 'flex-1 min-w-[120px] rounded-xl border px-3 py-2' }),
+          h('button', {
+            type: 'button',
+            onClick: () => { if (!newName.trim()) return; setCustomers((p) => [...p, { id: `cus_${Date.now()}`, name: newName.trim(), phone: newPhone.trim(), wallet: 0, notes: '' }]); setNewName(''); setNewPhone(''); },
+            className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black',
+          }, '新增顧客')
+        ),
+        h('input', { value: query, onChange: (e) => setQuery(e.target.value), placeholder: '搜尋顧客...', className: 'w-full rounded-xl bg-white border border-[#e6dcd0] px-3 py-2' }),
+        list.map((c) => {
+          const count = checkouts.filter((chk) => chk.customerName === c.name).length;
+          return h('div', { key: c.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex flex-wrap justify-between items-center gap-2' },
+            h('div', null,
+              h('div', { className: 'font-black text-sm' }, c.name),
+              h('div', { className: 'text-[#9c826b]' }, `${c.phone || '無電話'} · 消費 ${count} 次 · 儲值 $${c.wallet || 0}`)
+            ),
+            h('div', { className: 'flex gap-2' },
+              h('button', { type: 'button', onClick: () => setHistoryCustomer(c), className: 'px-3 py-1.5 rounded-xl bg-[#e8f0fe] text-[#3b5998] font-black' }, '消費紀錄'),
+              h('button', { type: 'button', onClick: () => setEditing({ ...c }), className: 'px-3 py-1.5 rounded-xl border' }, '編輯'),
+              h('button', { type: 'button', onClick: () => setPendingDelete(c), className: 'px-3 py-1.5 rounded-xl bg-red-50 text-red-600 font-black' }, '刪除')
+            )
+          );
+        }),
+        pendingDelete && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
+            h('div', { className: 'font-black text-sm text-center' }, `確定刪除顧客「${pendingDelete.name}」？`),
+            h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, '刪除後不會影響既有預約與結帳歷史紀錄。'),
+            h('div', { className: 'flex gap-2' },
+              h('button', { type: 'button', onClick: () => setPendingDelete(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
+              h('button', {
+                type: 'button',
+                onClick: () => { setCustomers((p) => p.filter((x) => x.id !== pendingDelete.id)); setPendingDelete(null); },
+                className: 'flex-1 py-2 rounded-xl bg-red-600 text-white font-black',
+              }, '確定刪除')
+            )
+          )
+        ),
+        editing && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3' },
+            h('div', { className: 'font-black text-sm' }, '編輯顧客資料'),
+            h('input', { value: editing.name, onChange: (e) => setEditing({ ...editing, name: e.target.value }), className: 'w-full border rounded-xl px-3 py-2' }),
+            h('input', { value: editing.phone || '', onChange: (e) => setEditing({ ...editing, phone: e.target.value }), className: 'w-full border rounded-xl px-3 py-2' }),
+            h('div', { className: 'p-2.5 rounded-xl bg-[#faf6f0] flex justify-between' }, h('span', null, '儲值餘額（唯讀）'), h('span', { className: 'text-[#8c6b4f] font-black' }, `$${editing.wallet || 0}`)),
+            h('input', { value: editing.notes || '', onChange: (e) => setEditing({ ...editing, notes: e.target.value }), placeholder: '備註', className: 'w-full border rounded-xl px-3 py-2' }),
+            h('div', { className: 'flex gap-2' },
+              h('button', { type: 'button', onClick: () => setEditing(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
+              h('button', { type: 'button', onClick: () => { setCustomers((p) => p.map((x) => (x.id === editing.id ? editing : x))); setEditing(null); }, className: 'flex-1 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '儲存')
+            )
+          )
+        ),
+        historyCustomer && (() => {
+          const records = checkouts.filter((chk) => chk.customerName === historyCustomer.name).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+          return h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+            h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-lg max-h-[85vh] overflow-y-auto space-y-3' },
+              h('div', { className: 'flex justify-between items-center border-b pb-2' },
+                h('div', { className: 'font-black text-sm' }, `消費紀錄 — ${historyCustomer.name}`),
+                h('button', { type: 'button', onClick: () => setHistoryCustomer(null) }, '✕')
+              ),
+              records.length === 0
+                ? h('div', { className: 'py-8 text-center text-[#9c826b]' }, '目前尚無消費紀錄')
+                : records.map((r) => h('div', { key: r.id, className: 'p-3 rounded-xl border bg-[#fcfaf7] space-y-1' },
+                    h('div', { className: 'flex justify-between font-black text-sm' }, h('span', null, r.date), h('span', { className: 'text-[#8c6b4f]' }, `$${r.total}`)),
+                    (r.items || []).map((it, idx) => {
+                      const emp = employees.find((e) => e.id === it.designerId);
+                      return h('div', { key: it.id || idx, className: 'flex justify-between' }, h('span', null, `${it.serviceName}${emp ? `（${emp.name}）` : ''}`), h('span', null, `$${it.price}`));
+                    })
+                  )),
+              h('button', { type: 'button', onClick: () => setHistoryCustomer(null), className: 'w-full py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '關閉')
+            )
+          );
+        })()
+      );
+    }
+
+    function WalletView({ customers, setCustomers, topupPlans, setTopupPlans, isAdmin }) {
+      const [query, setQuery] = useState('');
+      const [pending, setPending] = useState(null);
+      const [newAmt, setNewAmt] = useState('');
+      const [newBonus, setNewBonus] = useState('');
+      const list = customers.filter((c) => c.name.includes(query.trim()) || (c.phone || '').includes(query.trim()));
+      return h('div', { className: 'space-y-4 text-xs font-bold' },
+        isAdmin && h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('div', { className: 'font-black text-sm' }, '儲值方案設定（儲多少送多少）'),
+          h('div', { className: 'flex flex-wrap gap-2' },
+            h('input', { type: 'number', value: newAmt, onChange: (e) => setNewAmt(e.target.value), placeholder: '儲值金額', className: 'w-28 rounded-xl border px-3 py-1.5' }),
+            h('input', { type: 'number', value: newBonus, onChange: (e) => setNewBonus(e.target.value), placeholder: '贈送金額', className: 'w-28 rounded-xl border px-3 py-1.5' }),
+            h('button', {
+              type: 'button',
+              onClick: () => { if (!Number(newAmt)) return; setTopupPlans((p) => [...p, { id: `tp_${Date.now()}`, amount: Number(newAmt), bonus: Number(newBonus || 0) }]); setNewAmt(''); setNewBonus(''); },
+              className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white font-black',
+            }, '新增方案')
+          ),
+          h('div', { className: 'flex flex-wrap gap-2' },
+            topupPlans.map((tp) => h('span', { key: tp.id, className: 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#faf6f0] border' },
+              `儲 $${tp.amount} 送 $${tp.bonus}`,
+              h('button', { type: 'button', onClick: () => setTopupPlans((p) => p.filter((x) => x.id !== tp.id)), className: 'text-red-500' }, '×')
+            ))
+          )
+        ),
+        h('input', { value: query, onChange: (e) => setQuery(e.target.value), placeholder: '搜尋顧客進行儲值...', className: 'w-full rounded-xl bg-white border border-[#e6dcd0] px-3 py-2' }),
+        list.map((c) => h('div', { key: c.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('div', { className: 'flex justify-between items-center' },
+            h('div', { className: 'font-black text-sm' }, `${c.name}（${c.phone || '無電話'}）`),
+            h('div', { className: 'text-emerald-700 font-black text-base' }, `$${c.wallet || 0}`)
+          ),
+          h('div', { className: 'flex flex-wrap gap-2' },
+            topupPlans.map((tp) => h('button', { key: tp.id, type: 'button', onClick: () => setPending({ customer: c, plan: tp }), className: 'px-3 py-1.5 rounded-xl bg-[#faf6f0] border hover:bg-[#f0e8de]' }, `儲 $${tp.amount} 送 $${tp.bonus}`))
+          )
+        )),
+        pending && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3' },
+            h('div', { className: 'font-black text-sm text-center' }, `確認為 ${pending.customer.name} 儲值 $${pending.plan.amount}（送 $${pending.plan.bonus}）？`),
+            h('div', { className: 'flex gap-2' },
+              h('button', { type: 'button', onClick: () => setPending(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
+              h('button', {
+                type: 'button',
+                onClick: () => { const add = Number(pending.plan.amount || 0) + Number(pending.plan.bonus || 0); setCustomers((p) => p.map((c) => (c.id === pending.customer.id ? { ...c, wallet: Number(c.wallet || 0) + add } : c))); setPending(null); },
+                className: 'flex-1 py-2 rounded-xl bg-emerald-600 text-white font-black',
+              }, '確定儲值')
+            )
+          )
+        )
+      );
+    }
+
+    function LedgerView({ ledger, setLedger }) {
+      const [month, setMonth] = useState(currentMonthStr());
+      const [type, setType] = useState('expense');
+      const [category, setCategory] = useState('耗材');
+      const [amount, setAmount] = useState('');
+      const [notes, setNotes] = useState('');
+      const list = ledger.filter((l) => (l.date || '').startsWith(month));
+      const income = list.filter((l) => l.type === 'income').reduce((s, l) => s + Number(l.amount || 0), 0);
+      const expense = list.filter((l) => l.type === 'expense').reduce((s, l) => s + Number(l.amount || 0), 0);
+      return h('div', { className: 'space-y-4 text-xs font-bold' },
+        h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' },
+          h('span', { className: 'font-black text-sm' }, '日記帳月份'),
+          h('input', { type: 'month', value: month, onChange: (e) => setMonth(e.target.value), className: 'rounded-xl border px-3 py-1.5' })
+        ),
+        h('div', { className: 'grid grid-cols-3 gap-2' },
+          h('div', { className: 'bg-white p-3 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '收入'), h('div', { className: 'text-lg font-black text-emerald-700' }, `$${income}`)),
+          h('div', { className: 'bg-white p-3 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '支出'), h('div', { className: 'text-lg font-black text-red-600' }, `$${expense}`)),
+          h('div', { className: 'bg-white p-3 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '淨額'), h('div', { className: 'text-lg font-black text-[#8c6b4f]' }, `$${income - expense}`))
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border flex flex-wrap gap-2' },
+          h('select', { value: type, onChange: (e) => setType(e.target.value), className: 'rounded-xl border px-3 py-2' }, h('option', { value: 'expense' }, '支出'), h('option', { value: 'income' }, '收入')),
+          h('input', { value: category, onChange: (e) => setCategory(e.target.value), placeholder: '分類', className: 'w-24 rounded-xl border px-3 py-2' }),
+          h('input', { type: 'number', value: amount, onChange: (e) => setAmount(e.target.value), placeholder: '金額', className: 'w-24 rounded-xl border px-3 py-2' }),
+          h('input', { value: notes, onChange: (e) => setNotes(e.target.value), placeholder: '備註', className: 'flex-1 min-w-[120px] rounded-xl border px-3 py-2' }),
+          h('button', { type: 'button', onClick: () => { if (!Number(amount)) return; setLedger((p) => [{ id: `lg_${Date.now()}`, date: todayStr(), type, category, amount: Number(amount), notes: notes.trim() }, ...p]); setAmount(''); setNotes(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增')
+        ),
+        list.map((l) => h('div', { key: l.id, className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' },
+          h('div', null, `${l.date} · ${l.category} ${l.notes ? `(${l.notes})` : ''}`),
+          h('div', { className: 'flex gap-3' },
+            h('span', { className: l.type === 'income' ? 'text-emerald-700 font-black' : 'text-red-600 font-black' }, `${l.type === 'income' ? '+' : '-'}$${l.amount}`),
+            h('button', { type: 'button', onClick: () => setLedger((p) => p.filter((x) => x.id !== l.id)), className: 'text-red-500' }, '刪除')
+          )
+        ))
+      );
+    }
+
+    function renderStatsBlock(emp, st) {
+      return h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2 text-xs font-bold' },
+        h('div', { className: 'font-black text-sm' }, `${emp.name} — 業績明細`),
+        h('div', { className: 'flex justify-between' }, h('span', null, '個人服務業績'), h('span', null, `$${st.sales}`)),
+        h('div', { className: 'flex justify-between' }, h('span', null, '項目抽成合計'), h('span', null, `$${st.commission}`)),
+        h('div', { className: 'pl-3 space-y-1 text-[11px] text-[#6e5540] border-l-2 border-[#e6dcd0]' },
+          h('div', { className: 'flex justify-between' }, h('span', null, `指定抽成（${st.designatedCount} 筆 / $${st.designatedSales}）`), h('span', null, `$${st.designatedCommission}`)),
+          h('div', { className: 'flex justify-between' }, h('span', null, `不指定抽成（${st.nonDesignatedCount} 筆 / $${st.nonDesignatedSales}）`), h('span', null, `$${st.nonDesignatedCommission}`)),
+          st.specialCount > 0 && h('div', { className: 'flex justify-between text-[#8c6b4f]' }, h('span', null, `特殊項目抽成（${st.specialCount} 筆）`), h('span', null, `$${st.specialCommission}`)),
+          st.promoCount > 0 && h('div', { className: 'flex justify-between text-emerald-700' }, h('span', null, `活動抽成（${st.promoCount} 筆）`), h('span', null, `$${st.promoCommission}`))
+        ),
+        h('div', { className: 'flex justify-between' }, h('span', null, `全店達標獎金（${st.storeBonusTriggered ? '已達標' : '未達標'}）`), h('span', null, `$${st.storeBonusAmt}`)),
+        h('div', { className: 'flex justify-between' }, h('span', null, `個人滿額獎金（${st.personalTierLabel}）`), h('span', null, `$${st.personalBonusAmt}`)),
+        h('div', { className: 'flex justify-between pt-2 border-t font-black text-sm text-[#8c6b4f]' }, h('span', null, '預估薪資'), h('span', null, `$${st.totalPay}`))
+      );
+    }
+
+    function PayrollView({ employees, checkouts, promo, storeBonus, personalBonus }) {
+      const [month, setMonth] = useState(currentMonthStr());
+      const mc = useMemo(() => checkouts.filter((c) => (c.date || '').startsWith(month)), [checkouts, month]);
+      return h('div', { className: 'space-y-4' },
+        h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' },
+          h('span', { className: 'font-black text-sm' }, '統計月份'),
+          h('input', { type: 'month', value: month, onChange: (e) => setMonth(e.target.value), className: 'rounded-xl border px-3 py-1.5 text-xs font-bold' })
+        ),
+        h('div', { className: 'grid md:grid-cols-3 gap-3' },
+          employees.map((e) => renderStatsBlock(e, calcEmpStats(e, mc, promo, storeBonus, personalBonus)))
+        )
+      );
+    }
+
+    function MyPerformanceView({ currentUser, checkouts, promo, storeBonus, personalBonus }) {
+      const [month, setMonth] = useState(currentMonthStr());
+      const mc = useMemo(() => checkouts.filter((c) => (c.date || '').startsWith(month)), [checkouts, month]);
+      return h('div', { className: 'space-y-4 max-w-md' },
+        h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' },
+          h('span', { className: 'font-black text-sm' }, '統計月份'),
+          h('input', { type: 'month', value: month, onChange: (e) => setMonth(e.target.value), className: 'rounded-xl border px-3 py-1.5 text-xs font-bold' })
+        ),
+        renderStatsBlock(currentUser, calcEmpStats(currentUser, mc, promo, storeBonus, personalBonus))
+      );
+    }
+
+    function ReportsView({ checkouts }) {
+      const [month, setMonth] = useState(currentMonthStr());
+      const list = useMemo(() => checkouts.filter((c) => (c.date || '').startsWith(month)), [checkouts, month]);
+      const totalRev = list.reduce((s, c) => s + Number(c.total || 0), 0);
+      const productRev = list.reduce((s, c) => s + (c.items || []).filter((i) => i.isProduct).reduce((x, i) => x + Number(i.price || 0), 0), 0);
+      const lineDisc = list.reduce((s, c) => s + Number(c.lineDiscountAmount || 0), 0);
+      const googleDisc = list.reduce((s, c) => s + Number(c.googleDiscountAmount || 0), 0);
+      const payTotals = list.reduce(
+        (acc, c) => ({
+          cash: acc.cash + Number(c.payments?.cash || 0),
+          linePay: acc.linePay + Number(c.payments?.linePay || 0),
+          transfer: acc.transfer + Number(c.payments?.transfer || 0),
+          wallet: acc.wallet + Number(c.payments?.wallet || 0),
+        }),
+        { cash: 0, linePay: 0, transfer: 0, wallet: 0 }
+      );
+      return h('div', { className: 'space-y-4 text-xs font-bold' },
+        h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' },
+          h('span', { className: 'font-black text-sm' }, '營運報表月份'),
+          h('input', { type: 'month', value: month, onChange: (e) => setMonth(e.target.value), className: 'rounded-xl border px-3 py-1.5' })
+        ),
+        h('div', { className: 'grid grid-cols-2 md:grid-cols-4 gap-3' },
+          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '本月總營收'), h('div', { className: 'text-xl font-black' }, `$${totalRev}`)),
+          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '結帳筆數'), h('div', { className: 'text-xl font-black' }, `${list.length} 筆`)),
+          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '產品銷售額'), h('div', { className: 'text-xl font-black text-blue-600' }, `$${productRev}`)),
+          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '店內淨賺 (40%)'), h('div', { className: 'text-xl font-black text-emerald-600' }, `$${Math.round(productRev * 0.4)}`))
+        ),
+        h('div', { className: 'grid md:grid-cols-2 gap-3' },
+          h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
+            h('div', { className: 'font-black text-sm' }, '付款方式統計'),
+            h('div', { className: 'flex justify-between' }, h('span', null, '現金'), h('span', null, `$${payTotals.cash}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, 'LINE Pay'), h('span', null, `$${payTotals.linePay}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '轉帳'), h('span', null, `$${payTotals.transfer}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '儲值扣款'), h('span', null, `$${payTotals.wallet}`))
+          ),
+          h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
+            h('div', { className: 'font-black text-sm' }, '折抵優惠統計'),
+            h('div', { className: 'flex justify-between' }, h('span', null, 'LINE 點數折抵'), h('span', null, `-$${lineDisc}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, 'Google 評論折抵'), h('span', null, `-$${googleDisc}`))
+          )
+        )
+      );
+    }
+
+    function StaffView({ employees, setEmployees, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus }) {
+      const [newName, setNewName] = useState('');
+      const [tierThreshold, setTierThreshold] = useState('');
+      const [tierBonus, setTierBonus] = useState('');
+
+      return h('div', { className: 'space-y-4 text-xs font-bold' },
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex gap-2' },
+          h('input', { value: newName, onChange: (e) => setNewName(e.target.value), placeholder: '新增人員姓名', className: 'flex-1 rounded-xl border px-3 py-2' }),
+          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: `emp_${Date.now()}`, name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
+        ),
+        h('div', { className: 'space-y-2.5' },
+          employees.map((e) => h('div', { key: e.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2.5' },
+            h('div', { className: 'flex flex-wrap items-center gap-2' },
+              h('input', { type: 'color', value: e.color || '#D4A373', onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, color: ev.target.value } : x))), className: 'w-8 h-8 rounded border cursor-pointer' }),
+              h('input', { value: e.name, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, name: ev.target.value } : x))), className: 'w-24 rounded-lg border px-2 py-1' }),
+              h('select', { value: e.role, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, role: ev.target.value } : x))), className: 'rounded-lg border px-2 py-1' }, h('option', { value: 'admin' }, '管理者'), h('option', { value: 'designer' }, '設計師')),
+              h('input', { value: e.password, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, password: ev.target.value } : x))), placeholder: '密碼', className: 'w-20 rounded-lg border px-2 py-1' }),
+              h('span', { className: 'text-[#9c826b]' }, '底薪'),
+              h('input', { type: 'number', value: e.baseSalary || 0, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, baseSalary: Number(ev.target.value) } : x))), className: 'w-20 rounded-lg border px-2 py-1' }),
+              h('span', { className: 'text-[#9c826b]' }, '指定%'),
+              h('input', { type: 'number', value: e.designatedRate, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, designatedRate: Number(ev.target.value) } : x))), className: 'w-16 rounded-lg border px-2 py-1' }),
+              h('span', { className: 'text-[#9c826b]' }, '不指定%'),
+              h('input', { type: 'number', value: e.nonDesignatedRate, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, nonDesignatedRate: Number(ev.target.value) } : x))), className: 'w-16 rounded-lg border px-2 py-1' }),
+              h('label', { className: 'flex items-center gap-1 ml-1 cursor-pointer' },
+                h('input', { type: 'checkbox', checked: e.showInCalendar !== false, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, showInCalendar: ev.target.checked } : x))) }),
+                '出現在預約表'
+              ),
+              employees.length > 1 && h('button', { type: 'button', onClick: () => setEmployees((p) => p.filter((x) => x.id !== e.id)), className: 'ml-auto text-red-500' }, '刪除')
+            ),
+            h('div', { className: 'pt-2 border-t border-[#f0e8de] flex flex-wrap items-center gap-2' },
+              h('span', { className: 'text-[#9c826b]' }, '特殊項目抽成：'),
+              (e.specialRates || []).map((sr, idx) => h('span', { key: idx, className: 'inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#faf6f0] border' },
+                `${sr.keyword} ${sr.rate}%`,
+                h('button', { type: 'button', onClick: () => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, specialRates: x.specialRates.filter((_, i) => i !== idx) } : x))), className: 'text-red-500' }, '×')
+              )),
+              h('button', {
+                type: 'button',
+                onClick: () => { const kw = prompt('輸入項目關鍵字（例如：霧眉）'); const rt = Number(prompt('輸入抽成百分比（例如：60）')); if (!kw || !rt) return; setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, specialRates: [...(x.specialRates || []), { keyword: kw.trim(), rate: rt }] } : x))); },
+                className: 'text-[#8c6b4f] underline',
+              }, '+ 新增特殊抽成')
+            )
+          ))
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('div', { className: 'font-black text-sm' }, '特定期間抽成活動（如：過年 6 抽）'),
+          h('label', { className: 'flex items-center gap-2' }, h('input', { type: 'checkbox', checked: promo.enabled, onChange: (e) => setPromo({ ...promo, enabled: e.target.checked }) }), '啟用活動抽成'),
+          h('div', { className: 'flex flex-wrap gap-2 items-center' },
+            h('input', { value: promo.name || '', onChange: (e) => setPromo({ ...promo, name: e.target.value }), placeholder: '活動名稱', className: 'rounded-lg border px-2 py-1' }),
+            h('input', { type: 'date', value: promo.startDate, onChange: (e) => setPromo({ ...promo, startDate: e.target.value }), className: 'rounded-lg border px-2 py-1' }),
+            h('input', { type: 'date', value: promo.endDate, onChange: (e) => setPromo({ ...promo, endDate: e.target.value }), className: 'rounded-lg border px-2 py-1' }),
+            h('input', { type: 'number', value: promo.rate, onChange: (e) => setPromo({ ...promo, rate: Number(e.target.value) }), className: 'w-20 rounded-lg border px-2 py-1' }),
+            h('span', null, '%')
+          )
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('div', { className: 'font-black text-sm' }, '全店總業績達標額外抽成'),
+          h('label', { className: 'flex items-center gap-2' }, h('input', { type: 'checkbox', checked: storeBonus.enabled, onChange: (e) => setStoreBonus({ ...storeBonus, enabled: e.target.checked }) }), '啟用'),
+          h('div', { className: 'flex flex-wrap gap-2 items-center' },
+            h('span', null, '門檻 $'),
+            h('input', { type: 'number', value: storeBonus.threshold, onChange: (e) => setStoreBonus({ ...storeBonus, threshold: Number(e.target.value) }), className: 'w-28 rounded-lg border px-2 py-1' }),
+            h('span', null, '額外抽成'),
+            h('input', { type: 'number', value: storeBonus.bonusRate, onChange: (e) => setStoreBonus({ ...storeBonus, bonusRate: Number(e.target.value) }), className: 'w-16 rounded-lg border px-2 py-1' }),
+            h('span', null, '%')
+          )
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('div', { className: 'font-black text-sm' }, '個人業績滿額累進固定獎金'),
+          h('label', { className: 'flex items-center gap-2' }, h('input', { type: 'checkbox', checked: personalBonus.enabled, onChange: (e) => setPersonalBonus({ ...personalBonus, enabled: e.target.checked }) }), '啟用'),
+          h('div', { className: 'flex flex-wrap gap-2 items-center' },
+            (personalBonus.tiers || []).map((t, i) => h('span', { key: i, className: 'inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#faf6f0] border' },
+              `滿 $${t.threshold} → $${t.bonus}`,
+              h('button', { type: 'button', onClick: () => setPersonalBonus({ ...personalBonus, tiers: personalBonus.tiers.filter((_, idx) => idx !== i) }), className: 'text-red-500' }, '×')
+            )),
+            h('input', { type: 'number', value: tierThreshold, onChange: (e) => setTierThreshold(e.target.value), placeholder: '門檻', className: 'w-24 rounded-lg border px-2 py-1' }),
+            h('input', { type: 'number', value: tierBonus, onChange: (e) => setTierBonus(e.target.value), placeholder: '獎金', className: 'w-20 rounded-lg border px-2 py-1' }),
+            h('button', { type: 'button', onClick: () => { if (!Number(tierThreshold)) return; setPersonalBonus({ ...personalBonus, tiers: [...(personalBonus.tiers || []), { threshold: Number(tierThreshold), bonus: Number(tierBonus || 0) }] }); setTierThreshold(''); setTierBonus(''); }, className: 'px-2.5 py-1 rounded-lg bg-[#8c6b4f] text-white' }, '+ 級距')
+          ),
+          h('div', { className: 'flex flex-wrap gap-2 items-center' },
+            h('span', null, '超過最高級距後每多 $'),
+            h('input', { type: 'number', value: personalBonus.extraStep, onChange: (e) => setPersonalBonus({ ...personalBonus, extraStep: Number(e.target.value) }), className: 'w-24 rounded-lg border px-2 py-1' }),
+            h('span', null, '加發 $'),
+            h('input', { type: 'number', value: personalBonus.extraBonus, onChange: (e) => setPersonalBonus({ ...personalBonus, extraBonus: Number(e.target.value) }), className: 'w-20 rounded-lg border px-2 py-1' })
+          )
+        )
+      );
+    }
+
+    function SettingsView({ services, setServices, topupPlans, setTopupPlans, onClearTestData }) {
+      const [name, setName] = useState('');
+      const [price, setPrice] = useState('');
+      const [category, setCategory] = useState('美甲');
+      const [newTpAmt, setNewTpAmt] = useState('');
+      const [newTpBonus, setNewTpBonus] = useState('');
+      const [openCleanup, setOpenCleanup] = useState(false);
+      const [confirmTestClear, setConfirmTestClear] = useState(false);
+      const [resetCustomersToo, setResetCustomersToo] = useState(false);
+      const [clearNotice, setClearNotice] = useState('');
+
+      const addSrv = () => {
+        if (!name.trim()) return;
+        setServices((prev) => [...prev, { id: `srv_${Date.now()}`, category, name: name.trim(), price: Number(price || 0), duration: 60, isProduct: category === '產品' }]);
+        setName('');
+        setPrice('');
+      };
+
+      return h('div', { className: 'space-y-4 text-xs font-bold' },
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
+          h('div', { className: 'font-black text-sm' }, '服務項目與產品管理'),
+          h('div', { className: 'flex flex-wrap gap-2' },
+            h('select', { value: category, onChange: (e) => setCategory(e.target.value), className: 'rounded-xl border px-2 py-2' },
+              h('option', { value: '美甲' }, '美甲'),
+              h('option', { value: '美睫' }, '美睫'),
+              h('option', { value: '紋繡' }, '紋繡'),
+              h('option', { value: '產品' }, '產品')
+            ),
+            h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: '項目名稱', className: 'flex-1 min-w-[120px] rounded-xl border px-3 py-2' }),
+            h('input', { type: 'number', value: price, onChange: (e) => setPrice(e.target.value), placeholder: '價格', className: 'w-24 rounded-xl border px-3 py-2' }),
+            h('button', { type: 'button', onClick: addSrv, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增')
+          ),
+          h('div', { className: 'space-y-1.5' },
+            services.map((s) => h('div', { key: s.id, className: 'flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-[#faf6f0]' },
+              h('select', {
+                value: s.category,
+                onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, category: e.target.value, isProduct: e.target.value === '產品' } : x))),
+                className: 'rounded-lg border bg-white px-2 py-1',
+              },
+                h('option', { value: '美甲' }, '美甲'),
+                h('option', { value: '美睫' }, '美睫'),
+                h('option', { value: '紋繡' }, '紋繡'),
+                h('option', { value: '產品' }, '產品')
+              ),
+              h('input', {
+                value: s.name,
+                onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, name: e.target.value } : x))),
+                className: 'flex-1 min-w-[120px] rounded-lg border bg-white px-2 py-1',
+              }),
+              '$',
+              h('input', {
+                type: 'number',
+                value: s.price,
+                onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, price: Number(e.target.value) } : x))),
+                className: 'w-20 rounded-lg border bg-white px-2 py-1 text-right',
+              }),
+              h('button', { type: 'button', onClick: () => setServices((p) => p.filter((x) => x.id !== s.id)), className: 'text-red-500' }, '刪除')
+            ))
+          )
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('div', { className: 'font-black text-sm' }, '儲值方案管理'),
+          h('div', { className: 'flex flex-wrap gap-2' },
+            h('input', { type: 'number', value: newTpAmt, onChange: (e) => setNewTpAmt(e.target.value), placeholder: '儲值金額', className: 'w-28 rounded-xl border px-3 py-1.5' }),
+            h('input', { type: 'number', value: newTpBonus, onChange: (e) => setNewTpBonus(e.target.value), placeholder: '贈送金額', className: 'w-28 rounded-xl border px-3 py-1.5' }),
+            h('button', {
+              type: 'button',
+              onClick: () => { if (!Number(newTpAmt)) return; setTopupPlans((p) => [...p, { id: `tp_${Date.now()}`, amount: Number(newTpAmt), bonus: Number(newTpBonus || 0) }]); setNewTpAmt(''); setNewTpBonus(''); },
+              className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white font-black',
+            }, '新增方案')
+          ),
+          topupPlans.map((tp) => h('div', { key: tp.id, className: 'flex items-center justify-between p-2.5 rounded-xl bg-[#faf6f0]' },
+            h('span', null, `儲 $${tp.amount} 送 $${tp.bonus}`),
+            h('button', { type: 'button', onClick: () => setTopupPlans((p) => p.filter((x) => x.id !== tp.id)), className: 'text-red-500' }, '刪除')
+          ))
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('button', {
+            type: 'button',
+            onClick: () => setOpenCleanup((v) => !v),
+            className: 'w-full flex items-center justify-between font-black text-sm text-[#4e3827]',
+          },
+            h('span', null, '系統維護與資料清理'),
+            h('span', { className: 'text-xs text-[#8c6b4f]' }, openCleanup ? '收合 ▲' : '展開 ▼')
+          ),
+          openCleanup && h('div', { className: 'space-y-2 pt-1' },
+            h('div', { className: 'flex flex-wrap gap-2' },
+              h('button', {
+                type: 'button',
+                onClick: () => { setResetCustomersToo(false); setConfirmTestClear(true); },
+                className: 'px-4 py-2 rounded-xl bg-amber-600 text-white font-black',
+              }, '一鍵清除假資料（預約/結帳/休假/日記帳）'),
+              h('button', {
+                type: 'button',
+                onClick: () => { try { localStorage.removeItem(STORAGE_KEY); } catch (_) {} location.reload(); },
+                className: 'px-4 py-2 rounded-xl bg-red-600 text-white font-black',
+              }, '清除本機快取並重整')
+            ),
+            clearNotice && h('div', { className: 'text-emerald-700 font-black' }, clearNotice)
+          )
+        ),
+        confirmTestClear && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border border-[#e6dcd0]' },
+            h('div', { className: 'font-black text-sm text-center' }, '確定一鍵清除假資料？'),
+            h('div', { className: 'text-[11px] text-[#6e5540] leading-relaxed' }, '將清空所有預約、結帳紀錄、休假／公休標記與日記帳，並同步更新雲端（人員、服務項目、儲值方案會保留）。'),
+            h('label', { className: 'flex items-center gap-2 text-[11px] text-[#6e5540] cursor-pointer' },
+              h('input', { type: 'checkbox', checked: resetCustomersToo, onChange: (e) => setResetCustomersToo(e.target.checked) }),
+              '同時還原預設顧客名單與儲值餘額'
+            ),
+            h('div', { className: 'flex gap-2 pt-1' },
+              h('button', { type: 'button', onClick: () => setConfirmTestClear(false), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
+              h('button', {
+                type: 'button',
+                onClick: () => {
+                  if (onClearTestData) onClearTestData({ resetCustomers: resetCustomersToo });
+                  setConfirmTestClear(false);
+                  setClearNotice('已一鍵清除假資料並同步至雲端。');
+                },
+                className: 'flex-1 py-2 rounded-xl bg-amber-600 text-white font-black',
+              }, '確定清除')
+            )
+          )
+        )
+      );
+    }
+
+    function App() {
+      const initial = useMemo(() => loadInitial(), []);
+      const [employees, setEmployees] = useState(initial?.employees || DEFAULT_EMPLOYEES);
+      const [services, setServices] = useState(initial?.services || DEFAULT_SERVICES);
+      const [customers, setCustomers] = useState(initial?.customers || DEFAULT_CUSTOMERS);
+      const [appointments, setAppointments] = useState(initial?.appointments || []);
+      const [checkouts, setCheckouts] = useState(initial?.checkouts || []);
+      const [daysOff, setDaysOff] = useState(initial?.daysOff || []);
+      const [ledger, setLedger] = useState(initial?.ledger || []);
+      const [topupPlans, setTopupPlans] = useState(initial?.topupPlans || DEFAULT_TOPUP_PLANS);
+      const [promo, setPromo] = useState(initial?.promo || DEFAULT_PROMO);
+      const [storeBonus, setStoreBonus] = useState(initial?.storeBonus || DEFAULT_STORE_BONUS);
+      const [personalBonus, setPersonalBonus] = useState(initial?.personalBonus || DEFAULT_PERSONAL_BONUS);
+
+      const [currentUserId, setCurrentUserId] = useState(initial?.currentUserId || null);
+      const currentUser = useMemo(() => employees.find((e) => e.id === currentUserId) || null, [employees, currentUserId]);
+      const [activeTab, setActiveTab] = useState('calendar');
+      const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+      const [selectedDate, setSelectedDate] = useState(todayStr());
+      const [aptModalOpen, setAptModalOpen] = useState(false);
+      const [editingApt, setEditingApt] = useState(null);
+      const [checkoutApt, setCheckoutApt] = useState(null);
+
+      const cloudReadyRef = useRef(false);
+      const isRemoteUpdateRef = useRef(false);
+
+      const [loginSelectedId, setLoginSelectedId] = useState(employees[0]?.id || '');
+      const [loginPassword, setLoginPassword] = useState('');
+      const [loginError, setLoginError] = useState('');
+
+      useEffect(() => {
+        if (!employees.some((e) => e.id === loginSelectedId) && employees[0]) {
+          setLoginSelectedId(employees[0].id);
+        }
+      }, [employees, loginSelectedId]);
+
+      useEffect(() => {
+        if (!CLOUD_DOC_REF) {
+          cloudReadyRef.current = true;
+          return undefined;
+        }
+        const unsub = onSnapshot(
+          CLOUD_DOC_REF,
+          (snap) => {
+            if (snap.exists()) {
+              const d = snap.data();
+              isRemoteUpdateRef.current = true;
+              if (Array.isArray(d.employees)) setEmployees(d.employees);
+              if (Array.isArray(d.services)) setServices(d.services);
+              if (Array.isArray(d.customers)) setCustomers(d.customers);
+              if (Array.isArray(d.appointments)) setAppointments(d.appointments);
+              if (Array.isArray(d.checkouts)) setCheckouts(d.checkouts);
+              if (Array.isArray(d.daysOff)) setDaysOff(d.daysOff);
+              if (Array.isArray(d.ledger)) setLedger(d.ledger);
+              if (Array.isArray(d.topupPlans)) setTopupPlans(d.topupPlans);
+              if (d.promo) setPromo(d.promo);
+              if (d.storeBonus) setStoreBonus(d.storeBonus);
+              if (d.personalBonus) setPersonalBonus(d.personalBonus);
+            }
+            cloudReadyRef.current = true;
+          },
+          () => { cloudReadyRef.current = true; }
+        );
+        return () => unsub();
+      }, []);
+
+      useEffect(() => {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({ employees, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, currentUserId }));
+        } catch (_) {}
+        if (!CLOUD_DOC_REF || !cloudReadyRef.current) return;
+        if (isRemoteUpdateRef.current) {
+          isRemoteUpdateRef.current = false;
+          return;
+        }
+        const t = setTimeout(() => {
+          setDoc(CLOUD_DOC_REF, { employees, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+        }, 300);
+        return () => clearTimeout(t);
+      }, [employees, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, currentUserId]);
+
+      if (!currentUser) {
+        return h(LoginView, {
+          employees,
+          selectedId: loginSelectedId,
+          password: loginPassword,
+          error: loginError,
+          onSelectId: (id) => { setLoginSelectedId(id); setLoginError(''); },
+          onChangePassword: (val) => { setLoginPassword(val); setLoginError(''); },
+          onSubmit: (e) => {
+            e.preventDefault();
+            const emp = employees.find((x) => x.id === loginSelectedId);
+            if (!emp || emp.password !== loginPassword) {
+              setLoginError('密碼錯誤，請重新輸入');
+              return;
+            }
+            setLoginPassword('');
+            setLoginError('');
+            setCurrentUserId(emp.id);
+            setActiveTab('calendar');
+          },
+        });
+      }
+
+      const isAdmin = currentUser.role === 'admin';
+      const visibleEmployees = employees.filter((e) => e.showInCalendar !== false);
+      const nav = isAdmin
+        ? [
+            ['calendar', '個人行事曆'], ['month', '月曆總覽'], ['daily', '每日預約'], ['checkout', '結帳管理'],
+            ['customers', '顧客管理'], ['wallet', '儲值管理'], ['ledger', '日記帳'], ['payroll', '業績薪酬'],
+            ['reports', '營運報表'], ['staff', '人員管理'], ['settings', '系統設定'],
+          ]
+        : [
+            ['calendar', '個人行事曆'], ['month', '月曆總覽'], ['daily', '每日預約'], ['checkout', '結帳管理'],
+            ['customers', '顧客管理'], ['wallet', '儲值管理'], ['myPerformance', '我的業績'],
+          ];
+
+      const saveApt = (apt) => {
+        setAppointments((prev) => {
+          const i = prev.findIndex((x) => x.id === apt.id);
+          if (i >= 0) {
+            const c = [...prev];
+            c[i] = apt;
+            return c;
+          }
+          return [...prev, apt];
+        });
+        setAptModalOpen(false);
+        setEditingApt(null);
+      };
+
+      const renderNavButtons = (onPick) =>
+        nav.map(([id, label]) =>
+          h('button', {
+            key: id,
+            type: 'button',
+            onClick: () => { setActiveTab(id); if (onPick) onPick(); },
+            className: `w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${activeTab === id ? 'bg-[#8c6b4f] text-white shadow' : 'text-[#6e5540] hover:bg-[#faf6f0]'}`,
+          }, label)
+        );
+
+      return h('div', { className: 'min-h-screen bg-[#f7f2ec] text-[#4e3827] flex' },
+        h('aside', { className: 'hidden md:flex md:flex-col md:w-64 bg-white border-r border-[#e6dcd0] shrink-0' },
+          h('div', { className: 'p-5 border-b border-[#f0e8de] flex items-center gap-3' },
+            h('div', { className: 'w-10 h-10 rounded-2xl bg-gradient-to-br from-[#8c6b4f] to-[#c4a484] text-white font-black flex items-center justify-center shadow' }, 'OB'),
+            h('div', null, h('div', { className: 'font-black text-sm tracking-wide' }, 'ONE BEAUTY'), h('div', { className: 'text-[10px] font-bold text-[#9c826b]' }, 'SALON 門市營運系統'))
+          ),
+          h('nav', { className: 'flex-1 p-3 space-y-1 overflow-y-auto' }, renderNavButtons()),
+          h('div', { className: 'p-3 border-t border-[#f0e8de] space-y-2' },
+            h('div', { className: 'px-3 py-2 rounded-xl bg-[#faf6f0] flex items-center justify-between text-xs font-bold' }, h('span', null, currentUser.name), h('span', { className: 'px-2 py-0.5 rounded-full bg-white text-[#8c6b4f] border border-[#e6dcd0]' }, isAdmin ? '管理者' : '設計師')),
+            h('button', { type: 'button', onClick: () => setCurrentUserId(null), className: 'w-full py-2 rounded-xl border border-[#e0d5c8] text-xs font-bold text-[#6e5540] hover:bg-[#faf6f0]' }, '登出')
+          )
+        ),
+        mobileMenuOpen && h('div', { className: 'fixed inset-0 z-50 md:hidden flex' },
+          h('div', { className: 'w-64 bg-white h-full flex flex-col shadow-2xl' },
+            h('div', { className: 'p-4 border-b border-[#f0e8de] flex items-center justify-between' }, h('span', { className: 'font-black text-sm' }, 'ONE BEAUTY SALON'), h('button', { type: 'button', onClick: () => setMobileMenuOpen(false) }, '✕')),
+            h('nav', { className: 'flex-1 p-3 space-y-1 overflow-y-auto' }, renderNavButtons(() => setMobileMenuOpen(false))),
+            h('div', { className: 'p-3 border-t border-[#f0e8de]' }, h('button', { type: 'button', onClick: () => { setMobileMenuOpen(false); setCurrentUserId(null); }, className: 'w-full py-2 rounded-xl border text-xs font-bold' }, `登出 (${currentUser.name})`))
+          ),
+          h('div', { className: 'flex-1 bg-black/40', onClick: () => setMobileMenuOpen(false) })
+        ),
+        h('div', { className: 'flex-1 flex flex-col min-w-0' },
+          h('header', { className: 'bg-white border-b border-[#e6dcd0] px-4 py-3 flex items-center justify-between sticky top-0 z-20' },
+            h('div', { className: 'flex items-center gap-3' },
+              h('button', { type: 'button', onClick: () => setMobileMenuOpen(true), className: 'md:hidden p-1.5 rounded-lg bg-[#faf6f0] font-black' }, '☰'),
+              h('h1', { className: 'font-black text-base' }, nav.find(([id]) => id === activeTab)?.[1] || 'ONE BEAUTY SALON')
+            ),
+            (activeTab === 'calendar' || activeTab === 'month' || activeTab === 'daily') && h('button', { type: 'button', onClick: () => { setEditingApt(null); setAptModalOpen(true); }, className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white text-xs font-black shadow' }, '+ 新增預約')
+          ),
+          h('main', { className: 'flex-1 p-3 md:p-6 overflow-y-auto max-w-6xl w-full mx-auto' },
+            activeTab === 'calendar' && h(PersonalCalendarView, { date: selectedDate, setDate: setSelectedDate, employees: visibleEmployees, appointments, daysOff, onEdit: (apt) => { setEditingApt(apt); setAptModalOpen(true); } }),
+            activeTab === 'month' && h(MonthCalendarView, { selectedDate, setSelectedDate, employees: visibleEmployees, appointments, daysOff, setDaysOff, currentUser, onEdit: (apt) => { setEditingApt(apt); setAptModalOpen(true); } }),
+            activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, onEdit: (apt) => { setEditingApt(apt); setAptModalOpen(true); }, onCheckout: (apt) => { setCheckoutApt(apt); setActiveTab('checkout'); } }),
+            activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, isAdmin, onDone: () => setActiveTab('daily') }),
+            activeTab === 'customers' && h(CustomersView, { customers, setCustomers, checkouts, employees }),
+            activeTab === 'wallet' && h(WalletView, { customers, setCustomers, topupPlans, setTopupPlans, isAdmin }),
+            activeTab === 'ledger' && isAdmin && h(LedgerView, { ledger, setLedger }),
+            activeTab === 'payroll' && isAdmin && h(PayrollView, { employees, checkouts, promo, storeBonus, personalBonus }),
+            activeTab === 'myPerformance' && !isAdmin && h(MyPerformanceView, { currentUser, checkouts, promo, storeBonus, personalBonus }),
+            activeTab === 'reports' && isAdmin && h(ReportsView, { checkouts }),
+            activeTab === 'staff' && isAdmin && h(StaffView, { employees, setEmployees, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus }),
+            activeTab === 'settings' && isAdmin && h(SettingsView, {
+              services,
+              setServices,
+              topupPlans,
+              setTopupPlans,
+              onClearTestData: ({ resetCustomers }) => {
+                setAppointments([]);
+                setCheckouts([]);
+                setDaysOff([]);
+                setLedger([]);
+                setCheckoutApt(null);
+                setEditingApt(null);
+                setAptModalOpen(false);
+                if (resetCustomers) {
+                  setCustomers(DEFAULT_CUSTOMERS);
+                }
+              },
+            })
+          )
+        ),
+        aptModalOpen && h(AppointmentModal, {
+          initialDate: selectedDate,
+          apt: editingApt,
+          employees: visibleEmployees,
+          allEmployees: employees,
+          services,
+          customers,
+          setCustomers,
+          onClose: () => { setAptModalOpen(false); setEditingApt(null); },
+          onSave: saveApt,
+          onDelete: (id) => { setAppointments((p) => p.filter((a) => a.id !== id)); setAptModalOpen(false); setEditingApt(null); },
+          onGoCheckout: (apt) => { saveApt(apt); setCheckoutApt(apt); setActiveTab('checkout'); },
+        })
+      );
+    }
+
+    window.ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+  </script>
+</body>
+</html>
