@@ -99,7 +99,7 @@
     const { useState, useMemo, useEffect, useRef } = window.React;
     const h = window.React.createElement;
     const STORAGE_KEY = 'one_beauty_salon_v1';
-
+    const SESSION_USER_KEY = 'one_beauty_salon_user_id_v1';
     const todayStr = () => {
       const d = new Date();
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -1995,56 +1995,25 @@
       const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
       useEffect(() => {
-        if (!CLOUD_DOC_REF) {
-          setCloudReady(true);
-          return;
-        }
-        const unsub = onSnapshot(
-          CLOUD_DOC_REF,
-          (snap) => {
-            if (snap.exists()) {
-              const d = snap.data();
-              skipNextUpload.current = true;
-              if (Array.isArray(d.employees) && d.employees.length > 0) setEmployees(d.employees);
-              if (Array.isArray(d.services)) setServices(d.services);
-              if (Array.isArray(d.categories) && d.categories.length > 0) setCategories(d.categories);
-              if (Array.isArray(d.customers)) setCustomers(d.customers);
-              if (Array.isArray(d.topupPlans)) setTopupPlans(d.topupPlans);
-              if (Array.isArray(d.appointments)) setAppointments(d.appointments);
-              if (Array.isArray(d.checkouts)) setCheckouts(d.checkouts);
-              if (Array.isArray(d.daysOff)) setDaysOff(d.daysOff);
-              if (Array.isArray(d.ledger)) setLedger(d.ledger);
-              if (d.promo) setPromo(d.promo);
-              if (d.storeBonus) setStoreBonus(d.storeBonus);
-              if (d.personalBonus) setPersonalBonus(d.personalBonus);
-            }
-            setCloudStatus('雲端已同步');
-            setCloudReady(true);
-          },
-          () => {
-            setCloudStatus('同步離線（本機）');
-            setCloudReady(true);
+        if (currentUser) return;
+        try {
+          const savedId = localStorage.getItem(SESSION_USER_KEY) || sessionStorage.getItem(SESSION_USER_KEY);
+          if (!savedId) return;
+          const found = employees.find((x) => x.id === savedId);
+          if (found) {
+            setCurrentUser(found);
+            setLoginSelectedId(found.id);
           }
-        );
-        return () => unsub();
-      }, []);
+        } catch (_) {}
+      }, [employees, currentUser]);
 
       useEffect(() => {
-        const payload = { employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus };
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-        } catch (_) {}
-        if (!cloudReady || !CLOUD_DOC_REF) return;
-        if (skipNextUpload.current) {
-          skipNextUpload.current = false;
-          return;
+        if (!currentUser) return;
+        const stillExists = employees.find((x) => x.id === currentUser.id);
+        if (stillExists && stillExists !== currentUser) {
+          setCurrentUser(stillExists);
         }
-        setDoc(CLOUD_DOC_REF, payload)
-          .then(() => setCloudStatus('雲端已同步'))
-          .catch(() => setCloudStatus('雲端寫入失敗'));
-      }, [cloudReady, employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus]);
-
-      const visibleEmployees = useMemo(() => employees.filter((e) => e.showInCalendar !== false), [employees]);
+      }, [employees, currentUser]);
 
       const handleLogin = (e) => {
         e.preventDefault();
@@ -2054,8 +2023,20 @@
           return;
         }
         setCurrentUser(emp);
+        try {
+          localStorage.setItem(SESSION_USER_KEY, emp.id);
+          sessionStorage.setItem(SESSION_USER_KEY, emp.id);
+        } catch (_) {}
         setLoginPassword('');
         setLoginError('');
+      };
+
+      const handleLogout = () => {
+        setCurrentUser(null);
+        try {
+          localStorage.removeItem(SESSION_USER_KEY);
+          sessionStorage.removeItem(SESSION_USER_KEY);
+        } catch (_) {}
       };
 
       const saveApt = (apt) => {
@@ -2125,7 +2106,7 @@
           ),
           h('div', { className: 'p-3 border-t border-[#f0e8de] space-y-2' },
             h('div', { className: 'text-[10px] font-bold text-center text-[#9c826b]' }, cloudStatus),
-            h('button', { type: 'button', onClick: () => setCurrentUser(null), className: 'w-full py-2 rounded-xl border border-[#e0d5c8] text-xs font-black text-[#6e5540] hover:bg-[#faf6f0]' }, '登出')
+            h('button', { type: 'button', onClick: handleLogout, className: 'w-full py-2 rounded-xl border border-[#e0d5c8] text-xs font-black text-[#6e5540] hover:bg-[#faf6f0]' }, '登出')
           )
         ),
         h('main', { className: 'flex-1 min-w-0 flex flex-col' },
