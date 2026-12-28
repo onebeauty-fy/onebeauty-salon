@@ -1255,9 +1255,29 @@
     function WalletView({ customers, setCustomers, topupPlans, setTopupPlans, isAdmin }) {
       const [query, setQuery] = useState('');
       const [pending, setPending] = useState(null);
+      const [pendingDeletePlan, setPendingDeletePlan] = useState(null);
       const [newAmt, setNewAmt] = useState('');
       const [newBonus, setNewBonus] = useState('');
+      const [newCusName, setNewCusName] = useState('');
+      const [newCusPhone, setNewCusPhone] = useState('');
+      const [newCusWallet, setNewCusWallet] = useState('');
       const list = customers.filter((c) => c.name.includes(query.trim()) || (c.phone || '').includes(query.trim()));
+      const addCustomerAndTopup = () => {
+        const name = newCusName.trim();
+        if (!name) return;
+        const initWallet = Math.max(0, Number(newCusWallet || 0));
+        const existing = customers.find((c) => c.name === name);
+        if (existing) {
+          if (initWallet > 0) {
+            setCustomers((p) => p.map((c) => (c.id === existing.id ? { ...c, wallet: Number(c.wallet || 0) + initWallet } : c)));
+          }
+        } else {
+          setCustomers((p) => [...p, { id: `cus_${Date.now()}`, name, phone: newCusPhone.trim(), wallet: initWallet, notes: '' }]);
+        }
+        setNewCusName('');
+        setNewCusPhone('');
+        setNewCusWallet('');
+      };
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         isAdmin && h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
           h('div', { className: 'font-black text-sm' }, '儲值方案設定（儲多少送多少）'),
@@ -1273,8 +1293,21 @@
           h('div', { className: 'flex flex-wrap gap-2' },
             topupPlans.map((tp) => h('span', { key: tp.id, className: 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#faf6f0] border' },
               `儲 $${tp.amount} 送 $${tp.bonus}`,
-              h('button', { type: 'button', onClick: () => setTopupPlans((p) => p.filter((x) => x.id !== tp.id)), className: 'text-red-500' }, '×')
+              h('button', { type: 'button', onClick: () => setPendingDeletePlan(tp), className: 'text-red-500' }, '×')
             ))
+          )
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
+          h('div', { className: 'font-black text-sm' }, '新增客戶並儲值'),
+          h('div', { className: 'flex flex-wrap gap-2' },
+            h('input', { value: newCusName, onChange: (e) => setNewCusName(e.target.value), placeholder: '顧客姓名', className: 'flex-1 min-w-[110px] rounded-xl border px-3 py-2' }),
+            h('input', { value: newCusPhone, onChange: (e) => setNewCusPhone(e.target.value), placeholder: '聯絡電話', className: 'flex-1 min-w-[110px] rounded-xl border px-3 py-2' }),
+            h('input', { type: 'number', value: newCusWallet, onChange: (e) => setNewCusWallet(e.target.value), placeholder: '儲值金額（選填）', className: 'w-36 rounded-xl border px-3 py-2 text-right' }),
+            h('button', {
+              type: 'button',
+              onClick: addCustomerAndTopup,
+              className: 'px-4 py-2 rounded-xl bg-emerald-600 text-white font-black',
+            }, '+ 新增顧客儲值')
           )
         ),
         h('input', { value: query, onChange: (e) => setQuery(e.target.value), placeholder: '搜尋顧客進行儲值...', className: 'w-full rounded-xl bg-white border border-[#e6dcd0] px-3 py-2' }),
@@ -1287,6 +1320,23 @@
             topupPlans.map((tp) => h('button', { key: tp.id, type: 'button', onClick: () => setPending({ customer: c, plan: tp }), className: 'px-3 py-1.5 rounded-xl bg-[#faf6f0] border hover:bg-[#f0e8de]' }, `儲 $${tp.amount} 送 $${tp.bonus}`))
           )
         )),
+        pendingDeletePlan && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
+            h('div', { className: 'font-black text-sm text-center' }, `確定刪除儲值方案「儲 $${pendingDeletePlan.amount} 送 $${pendingDeletePlan.bonus}」？`),
+            h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, '刪除後不會影響顧客既有的儲值餘額。'),
+            h('div', { className: 'flex gap-2' },
+              h('button', { type: 'button', onClick: () => setPendingDeletePlan(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
+              h('button', {
+                type: 'button',
+                onClick: () => {
+                  setTopupPlans((p) => p.filter((x) => x.id !== pendingDeletePlan.id));
+                  setPendingDeletePlan(null);
+                },
+                className: 'flex-1 py-2 rounded-xl bg-red-600 text-white font-black',
+              }, '確定刪除')
+            )
+          )
+        ),
         pending && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
           h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3' },
             h('div', { className: 'font-black text-sm text-center' }, `確認為 ${pending.customer.name} 儲值 $${pending.plan.amount}（送 $${pending.plan.bonus}）？`),
@@ -1562,6 +1612,7 @@
       const [newTpAmt, setNewTpAmt] = useState('');
       const [newTpBonus, setNewTpBonus] = useState('');
       const [pendingDeleteService, setPendingDeleteService] = useState(null);
+      const [pendingDeletePlan, setPendingDeletePlan] = useState(null);
       const [expandedCats, setExpandedCats] = useState({});
       const allCats = useMemo(() => {
         const set = new Set([...(categories || DEFAULT_CATEGORIES), ...services.map((s) => s.category).filter(Boolean)]);
@@ -1744,8 +1795,25 @@
           h('div', { className: 'flex flex-wrap gap-2' },
             topupPlans.map((tp) => h('span', { key: tp.id, className: 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#faf6f0] border' },
               `儲 $${tp.amount} 送 $${tp.bonus}`,
-              h('button', { type: 'button', onClick: () => setTopupPlans((p) => p.filter((x) => x.id !== tp.id)), className: 'text-red-500' }, '×')
+              h('button', { type: 'button', onClick: () => setPendingDeletePlan(tp), className: 'text-red-500' }, '×')
             ))
+          )
+        ),
+        pendingDeletePlan && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
+            h('div', { className: 'font-black text-sm text-center' }, `確定刪除儲值方案「儲 $${pendingDeletePlan.amount} 送 $${pendingDeletePlan.bonus}」？`),
+            h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, '刪除後不會影響顧客既有的儲值餘額。'),
+            h('div', { className: 'flex gap-2' },
+              h('button', { type: 'button', onClick: () => setPendingDeletePlan(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
+              h('button', {
+                type: 'button',
+                onClick: () => {
+                  setTopupPlans((p) => p.filter((x) => x.id !== pendingDeletePlan.id));
+                  setPendingDeletePlan(null);
+                },
+                className: 'flex-1 py-2 rounded-xl bg-red-600 text-white font-black',
+              }, '確定刪除')
+            )
           )
         )
       );
