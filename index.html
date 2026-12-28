@@ -127,9 +127,9 @@
     };
 
     const DEFAULT_EMPLOYEES = [
-      { id: 'emp_1', name: '萱萱', role: 'admin', password: '1111', color: '#D4A373', baseSalary: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
-      { id: 'emp_2', name: '婷婷', role: 'admin', password: '2222', color: '#A3B18A', baseSalary: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
-      { id: 'emp_3', name: '慈慈', role: 'designer', password: '3333', color: '#E5989B', baseSalary: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [{ keyword: '霧眉', rate: 60 }], showInCalendar: true },
+      { id: 'emp_1', name: '萱萱', role: 'admin', password: '1111', color: '#D4A373', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
+      { id: 'emp_2', name: '婷婷', role: 'admin', password: '2222', color: '#A3B18A', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
+      { id: 'emp_3', name: '慈慈', role: 'designer', password: '3333', color: '#E5989B', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [{ keyword: '霧眉', rate: 60 }], showInCalendar: true },
     ];
     const DEFAULT_SERVICES = [
       { id: 'srv_1', category: '美甲', name: '單色凝膠美甲', price: 1200, duration: 90, isProduct: false },
@@ -192,7 +192,7 @@
 
     function calcEmpStats(emp, checkouts, promo, storeBonus, personalBonus) {
       let sales = 0;
-      let commission = 0;
+      let rawCommission = 0;
       let designatedCount = 0;
       let designatedSales = 0;
       let designatedCommission = 0;
@@ -203,6 +203,7 @@
       let specialCommission = 0;
       let promoCount = 0;
       let promoCommission = 0;
+      let designerDiscountDeduct = 0;
 
       const storeTotal = checkouts.reduce(
         (s, c) => s + (c.items || []).filter((i) => !i.isProduct).reduce((x, i) => x + Number(i.price || 0), 0),
@@ -211,8 +212,10 @@
 
       checkouts.forEach((c) => {
         const inPromo = Boolean(promo?.enabled && c.date >= promo.startDate && c.date <= promo.endDate);
-        (c.items || []).forEach((it) => {
-          if (it.isProduct || it.designerId !== emp.id) return;
+        const srvItems = (c.items || []).filter((i) => !i.isProduct);
+        const mySrvItems = srvItems.filter((i) => i.designerId === emp.id);
+
+        mySrvItems.forEach((it) => {
           const price = Number(it.price || 0);
           sales += price;
           let rate = it.isDesignated ? Number(emp.designatedRate || 0) : Number(emp.nonDesignatedRate || 0);
@@ -220,7 +223,7 @@
           if (special) rate = Number(special.rate || 0);
           if (inPromo) rate = Number(promo.rate || rate);
           const amt = Math.round((price * rate) / 100);
-          commission += amt;
+          rawCommission += amt;
 
           if (inPromo) {
             promoCount += 1;
@@ -238,22 +241,51 @@
             nonDesignatedCommission += amt;
           }
         });
+
+        const custDiscAmt = Number(c.customDiscountAmount || 0);
+        if (custDiscAmt > 0 && c.customDiscountBearer === 'designer' && mySrvItems.length > 0) {
+          const totalSrvPrice = srvItems.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
+          const mySrvPrice = mySrvItems.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
+          const share = totalSrvPrice > 0 ? mySrvPrice / totalSrvPrice : 1;
+          designerDiscountDeduct += Math.round(custDiscAmt * share);
+        }
       });
 
+      const effectiveSales = Math.max(0, sales - designerDiscountDeduct);
+      const avgRate = sales > 0 ? rawCommission / sales : Number(emp.designatedRate || 0) / 100;
+      let commission = rawCommission;
+      if (designerDiscountDeduct > 0) {
+        commission = Math.max(0, Math.round(effectiveSales * avgRate));
+      }
+
+      const threshold = Math.max(0, Number(emp.commissionThreshold || 0));
+      let thresholdApplied = false;
+      let overThresholdSales = effectiveSales;
+      if (threshold > 0) {
+        thresholdApplied = true;
+        if (effectiveSales <= threshold) {
+          overThresholdSales = 0;
+          commission = 0;
+        } else {
+          overThresholdSales = effectiveSales - threshold;
+          commission = Math.round(overThresholdSales * avgRate);
+        }
+      }
+
       const storeBonusTriggered = Boolean(storeBonus?.enabled && storeTotal >= Number(storeBonus.threshold || 0));
-      const storeBonusAmt = storeBonusTriggered ? Math.round((sales * Number(storeBonus.bonusRate || 0)) / 100) : 0;
+      const storeBonusAmt = storeBonusTriggered ? Math.round((effectiveSales * Number(storeBonus.bonusRate || 0)) / 100) : 0;
 
       let personalBonusAmt = 0;
       let personalTierLabel = '未達標';
       if (personalBonus?.enabled) {
         const sorted = [...(personalBonus.tiers || [])].sort((a, b) => b.threshold - a.threshold);
-        const matched = sorted.find((t) => sales >= t.threshold);
+        const matched = sorted.find((t) => effectiveSales >= t.threshold);
         if (matched) {
           personalBonusAmt = Number(matched.bonus || 0);
           personalTierLabel = `滿 $${matched.threshold}`;
           const maxTier = sorted[0];
-          if (sales > maxTier.threshold && personalBonus.extraStep > 0) {
-            const steps = Math.floor((sales - maxTier.threshold) / personalBonus.extraStep);
+          if (effectiveSales > maxTier.threshold && personalBonus.extraStep > 0) {
+            const steps = Math.floor((effectiveSales - maxTier.threshold) / personalBonus.extraStep);
             personalBonusAmt += steps * Number(personalBonus.extraBonus || 0);
             if (steps > 0) personalTierLabel += ` + 超額 ${steps} 階`;
           }
@@ -261,7 +293,13 @@
       }
 
       return {
-        sales, commission,
+        sales,
+        designerDiscountDeduct,
+        effectiveSales,
+        threshold,
+        thresholdApplied,
+        overThresholdSales,
+        commission,
         designatedCount, designatedSales, designatedCommission,
         nonDesignatedCount, nonDesignatedSales, nonDesignatedCommission,
         specialCount, specialCommission,
@@ -699,6 +737,9 @@
       const [items, setItems] = useState(() => checkoutApt?.items || []);
       const [lineDiscount, setLineDiscount] = useState(false);
       const [googleDiscount, setGoogleDiscount] = useState(false);
+      const [customDiscountAmount, setCustomDiscountAmount] = useState(0);
+      const [customDiscountReason, setCustomDiscountReason] = useState('');
+      const [customDiscountBearer, setCustomDiscountBearer] = useState('company');
       const [payments, setPayments] = useState({ cash: 0, linePay: 0, transfer: 0, wallet: 0 });
       const [notes, setNotes] = useState('');
       const [addOpen, setAddOpen] = useState(false);
@@ -708,7 +749,8 @@
       const subtotal = items.reduce((s, i) => s + Number(i.price || 0), 0);
       const lineDiscountAmount = lineDiscount ? 200 : 0;
       const googleDiscountAmount = googleDiscount ? 100 : 0;
-      const total = Math.max(0, subtotal - lineDiscountAmount - googleDiscountAmount);
+      const customDisc = Math.max(0, Number(customDiscountAmount || 0));
+      const total = Math.max(0, subtotal - lineDiscountAmount - googleDiscountAmount - customDisc);
       const walletBal = Math.max(0, Number(cus?.wallet || 0));
 
       const applyWalletBalance = (targetTotal, currentPayments) => {
@@ -736,6 +778,9 @@
           setItems(list);
           setLineDiscount(false);
           setGoogleDiscount(false);
+          setCustomDiscountAmount(0);
+          setCustomDiscountReason('');
+          setCustomDiscountBearer('company');
 
           const matchedCus = customers.find((c) => c.name === cName);
           const bal = Math.max(0, Number(matchedCus?.wallet || 0));
@@ -774,6 +819,9 @@
           subtotal,
           lineDiscountAmount,
           googleDiscountAmount,
+          customDiscountAmount: customDisc,
+          customDiscountReason: customDiscountReason.trim(),
+          customDiscountBearer: customDisc > 0 ? customDiscountBearer : null,
           total,
           payments: { cash: Number(payments.cash || 0), linePay: Number(payments.linePay || 0), transfer: Number(payments.transfer || 0), wallet: Number(payments.wallet || 0) },
           notes: notes.trim(),
@@ -862,7 +910,7 @@
                 onChange: (e) => {
                   const next = e.target.checked;
                   setLineDiscount(next);
-                  const nextTotal = Math.max(0, subtotal - (next ? 200 : 0) - (googleDiscount ? 100 : 0));
+                  const nextTotal = Math.max(0, subtotal - (next ? 200 : 0) - (googleDiscount ? 100 : 0) - customDisc);
                   setPayments((prev) => applyWalletBalance(nextTotal, prev));
                 },
               }),
@@ -875,11 +923,42 @@
                 onChange: (e) => {
                   const next = e.target.checked;
                   setGoogleDiscount(next);
-                  const nextTotal = Math.max(0, subtotal - (lineDiscount ? 200 : 0) - (next ? 100 : 0));
+                  const nextTotal = Math.max(0, subtotal - (lineDiscount ? 200 : 0) - (next ? 100 : 0) - customDisc);
                   setPayments((prev) => applyWalletBalance(nextTotal, prev));
                 },
               }),
               'Google 評論折抵 (-$100)'
+            )
+          ),
+          h('div', { className: 'p-3 rounded-xl bg-[#fcfaf7] border border-[#e6dcd0] space-y-2' },
+            h('div', { className: 'text-[#6e5540]' }, '自訂折扣（選填）'),
+            h('div', { className: 'flex flex-wrap gap-2 items-center' },
+              h('input', {
+                type: 'number',
+                value: customDiscountAmount || '',
+                onChange: (e) => {
+                  const val = Math.max(0, Number(e.target.value || 0));
+                  setCustomDiscountAmount(val);
+                  const nextTotal = Math.max(0, subtotal - lineDiscountAmount - googleDiscountAmount - val);
+                  setPayments((prev) => applyWalletBalance(nextTotal, prev));
+                },
+                placeholder: '折扣金額',
+                className: 'w-28 rounded-lg border bg-white px-2.5 py-1.5 text-right',
+              }),
+              h('input', {
+                value: customDiscountReason,
+                onChange: (e) => setCustomDiscountReason(e.target.value),
+                placeholder: '折扣原因（例如：生日禮）',
+                className: 'flex-1 min-w-[140px] rounded-lg border bg-white px-2.5 py-1.5',
+              }),
+              h('select', {
+                value: customDiscountBearer,
+                onChange: (e) => setCustomDiscountBearer(e.target.value),
+                className: 'rounded-lg border bg-white px-2.5 py-1.5',
+              },
+                h('option', { value: 'company' }, '算公司的（不扣抽成）'),
+                h('option', { value: 'designer' }, '算設計師的（扣除抽成業績）')
+              )
             )
           ),
           h('div', { className: 'p-3 rounded-xl bg-[#faf6f0] flex justify-between font-black' }, h('span', null, '應付總金額'), h('span', { className: 'text-lg text-[#8c6b4f]' }, `$${total}`)),
@@ -937,6 +1016,7 @@
                 if (Number(p.wallet || 0) > 0) parts.push(`儲值 $${Number(p.wallet)}`);
                 return h('div', { className: 'text-[11px] text-[#6e5540]' }, `付款：${parts.length > 0 ? parts.join(' / ') : '未填寫'}`);
               })(),
+              Number(c.customDiscountAmount || 0) > 0 && h('div', { className: 'text-[11px] text-amber-700' }, `自訂折扣 -$${c.customDiscountAmount}${c.customDiscountReason ? `（${c.customDiscountReason}）` : ''} · ${c.customDiscountBearer === 'designer' ? '算設計師' : '算公司'}`),
               c.notes && h('div', { className: 'text-[11px] text-[#8c6b4f]' }, `備註：${c.notes}`)
             ),
             h('div', { className: 'flex items-center gap-2' },
@@ -1178,6 +1258,8 @@
       return h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2 text-xs font-bold' },
         h('div', { className: 'font-black text-sm' }, `${emp.name} — 業績明細`),
         h('div', { className: 'flex justify-between' }, h('span', null, '個人服務業績'), h('span', null, `$${st.sales}`)),
+        st.designerDiscountDeduct > 0 && h('div', { className: 'flex justify-between text-amber-700' }, h('span', null, '設計師吸收折扣'), h('span', null, `-$${st.designerDiscountDeduct}`)),
+        st.thresholdApplied && h('div', { className: 'flex justify-between text-blue-700' }, h('span', null, `抽成門檻 $${st.threshold}`), h('span', null, `超額 $${st.overThresholdSales}`)),
         h('div', { className: 'flex justify-between' }, h('span', null, '項目抽成合計'), h('span', null, `$${st.commission}`)),
         h('div', { className: 'pl-3 space-y-1 text-[11px] text-[#6e5540] border-l-2 border-[#e6dcd0]' },
           h('div', { className: 'flex justify-between' }, h('span', null, `指定抽成（${st.designatedCount} 筆 / $${st.designatedSales}）`), h('span', null, `$${st.designatedCommission}`)),
@@ -1224,6 +1306,8 @@
       const productRev = list.reduce((s, c) => s + (c.items || []).filter((i) => i.isProduct).reduce((x, i) => x + Number(i.price || 0), 0), 0);
       const lineDisc = list.reduce((s, c) => s + Number(c.lineDiscountAmount || 0), 0);
       const googleDisc = list.reduce((s, c) => s + Number(c.googleDiscountAmount || 0), 0);
+      const customDiscCompany = list.filter((c) => c.customDiscountBearer !== 'designer').reduce((s, c) => s + Number(c.customDiscountAmount || 0), 0);
+      const customDiscDesigner = list.filter((c) => c.customDiscountBearer === 'designer').reduce((s, c) => s + Number(c.customDiscountAmount || 0), 0);
       const payTotals = list.reduce(
         (acc, c) => ({
           cash: acc.cash + Number(c.payments?.cash || 0),
@@ -1255,7 +1339,9 @@
           h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
             h('div', { className: 'font-black text-sm' }, '折抵優惠統計'),
             h('div', { className: 'flex justify-between' }, h('span', null, 'LINE 點數折抵'), h('span', null, `-$${lineDisc}`)),
-            h('div', { className: 'flex justify-between' }, h('span', null, 'Google 評論折抵'), h('span', null, `-$${googleDisc}`))
+            h('div', { className: 'flex justify-between' }, h('span', null, 'Google 評論折抵'), h('span', null, `-$${googleDisc}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '自訂折扣（算公司）'), h('span', null, `-$${customDiscCompany}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '自訂折扣（算設計師）'), h('span', null, `-$${customDiscDesigner}`))
           )
         )
       );
@@ -1269,7 +1355,7 @@
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex gap-2' },
           h('input', { value: newName, onChange: (e) => setNewName(e.target.value), placeholder: '新增人員姓名', className: 'flex-1 rounded-xl border px-3 py-2' }),
-          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: `emp_${Date.now()}`, name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
+          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: `emp_${Date.now()}`, name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
         ),
         h('div', { className: 'space-y-2.5' },
           employees.map((e) => h('div', { key: e.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2.5' },
@@ -1280,6 +1366,8 @@
               h('input', { value: e.password, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, password: ev.target.value } : x))), placeholder: '密碼', className: 'w-20 rounded-lg border px-2 py-1' }),
               h('span', { className: 'text-[#9c826b]' }, '底薪'),
               h('input', { type: 'number', value: e.baseSalary || 0, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, baseSalary: Number(ev.target.value) } : x))), className: 'w-20 rounded-lg border px-2 py-1' }),
+              h('span', { className: 'text-[#9c826b]' }, '抽成門檻'),
+              h('input', { type: 'number', value: e.commissionThreshold || 0, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, commissionThreshold: Number(ev.target.value) } : x))), placeholder: '0為不設', className: 'w-20 rounded-lg border px-2 py-1' }),
               h('span', { className: 'text-[#9c826b]' }, '指定%'),
               h('input', { type: 'number', value: e.designatedRate, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, designatedRate: Number(ev.target.value) } : x))), className: 'w-16 rounded-lg border px-2 py-1' }),
               h('span', { className: 'text-[#9c826b]' }, '不指定%'),
