@@ -126,6 +126,7 @@
       return MACARON_COLORS[Math.abs(hash) % MACARON_COLORS.length];
     };
 
+    const DEFAULT_CATEGORIES = ['美甲', '美睫', '紋繡', '產品'];
     const DEFAULT_EMPLOYEES = [
       { id: 'emp_1', name: '萱萱', role: 'admin', password: '1111', color: '#D4A373', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
       { id: 'emp_2', name: '婷婷', role: 'admin', password: '2222', color: '#A3B18A', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
@@ -633,6 +634,7 @@
       const [startTime, setStartTime] = useState(apt?.startTime || '10:30');
       const [endTime, setEndTime] = useState(apt?.endTime || '12:00');
       const [notes, setNotes] = useState(apt?.notes || '');
+      const [selectedCategory, setSelectedCategory] = useState('全部');
       const [items, setItems] = useState(() => {
         if (Array.isArray(apt?.items) && apt.items.length > 0) return apt.items;
         const firstSrv = services.find((s) => !s.isProduct) || services[0];
@@ -649,6 +651,22 @@
       const matchedCustomers = searchQuery.trim()
         ? customers.filter((c) => c.name.includes(searchQuery.trim()) || (c.phone || '').includes(searchQuery.trim()))
         : [];
+
+      const serviceCategories = useMemo(() => {
+        const set = new Set();
+        services.forEach((s) => set.add(s.isProduct ? '產品' : (s.category || '未分類')));
+        return ['全部', ...Array.from(set)];
+      }, [services]);
+
+      const groupedServices = useMemo(() => {
+        const map = new Map();
+        services.forEach((s) => {
+          const cat = s.isProduct ? '產品' : (s.category || '未分類');
+          if (!map.has(cat)) map.set(cat, []);
+          map.get(cat).push(s);
+        });
+        return map;
+      }, [services]);
 
       const selectableEmployees = useMemo(() => {
         const base = [...employees];
@@ -734,6 +752,14 @@
                   h('span', { className: 'text-[#6e5540]' }, `預約項目與設計師（共 ${items.length} 項）`),
                   !isCompleted && h('button', { type: 'button', onClick: addItem, className: 'px-2.5 py-1 rounded-lg bg-[#faf6f0] border border-[#e0d5c8] text-[#8c6b4f] font-black' }, '+ 新增項目')
                 ),
+                !isCompleted && serviceCategories.length > 2 && h('div', { className: 'flex flex-wrap gap-1.5' },
+                  serviceCategories.map((cat) => h('button', {
+                    key: cat,
+                    type: 'button',
+                    onClick: () => setSelectedCategory(cat),
+                    className: `px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${selectedCategory === cat ? 'bg-[#8c6b4f] text-white border-[#8c6b4f]' : 'bg-white text-[#6e5540] border-[#e0d5c8] hover:bg-[#faf6f0]'}`,
+                  }, cat))
+                ),
                 items.map((it, idx) => h('div', { key: it.id || idx, className: 'p-2.5 rounded-xl bg-[#faf6f0] border border-[#e6dcd0] space-y-2' },
                   h('div', { className: 'flex gap-2 items-center' },
                     h('select', {
@@ -744,7 +770,23 @@
                         if (srv && !srv.isProduct && idx === 0 && srv.duration) setEndTime(minutesToTime(timeToMinutes(startTime) + srv.duration));
                       },
                       className: 'flex-1 rounded-lg border bg-white px-2 py-1.5',
-                    }, services.map((s) => h('option', { key: s.id, value: s.name }, `[${s.isProduct ? '產品' : (s.category || '未分類')}] ${s.name}（$${s.price}）`))),
+                    },
+                      selectedCategory === '全部'
+                        ? Array.from(groupedServices.entries()).map(([cat, list]) =>
+                            h('optgroup', { key: cat, label: cat },
+                              list.map((s) => h('option', { key: s.id, value: s.name }, `${s.name}（$${s.price}）`))
+                            )
+                          )
+                        : (() => {
+                            const filtered = services.filter((s) => (s.isProduct ? '產品' : (s.category || '未分類')) === selectedCategory);
+                            const currentSrv = services.find((s) => s.name === it.serviceName);
+                            const showCurrent = currentSrv && !filtered.some((s) => s.id === currentSrv.id);
+                            return [
+                              showCurrent && h('option', { key: currentSrv.id, value: currentSrv.name }, `[${currentSrv.isProduct ? '產品' : (currentSrv.category || '未分類')}] ${currentSrv.name}（$${currentSrv.price}）`),
+                              ...filtered.map((s) => h('option', { key: s.id, value: s.name }, `${s.name}（$${s.price}）`)),
+                            ];
+                          })()
+                    ),
                     items.length > 1 && !isCompleted && h('button', { type: 'button', onClick: () => setItems((p) => p.filter((_, i) => i !== idx)), className: 'text-red-500 px-1' }, '×')
                   ),
                   h('div', { className: 'flex gap-2 items-center' },
@@ -1512,16 +1554,44 @@
       );
     }
 
-    function SettingsView({ services, setServices, topupPlans, setTopupPlans, onClearTestData }) {
+    function SettingsView({ services, setServices, categories, setCategories, topupPlans, setTopupPlans, onClearTestData }) {
       const [name, setName] = useState('');
       const [price, setPrice] = useState('');
-      const [category, setCategory] = useState('美甲');
+      const [category, setCategory] = useState(categories[0] || '美甲');
+      const [newCategory, setNewCategory] = useState('');
       const [newTpAmt, setNewTpAmt] = useState('');
       const [newTpBonus, setNewTpBonus] = useState('');
       const [openCleanup, setOpenCleanup] = useState(false);
       const [confirmTestClear, setConfirmTestClear] = useState(false);
       const [resetCustomersToo, setResetCustomersToo] = useState(false);
       const [clearNotice, setClearNotice] = useState('');
+
+      const allCats = useMemo(() => {
+        const set = new Set([...(categories || DEFAULT_CATEGORIES), ...services.map((s) => s.category).filter(Boolean)]);
+        if (!set.has('產品')) set.add('產品');
+        return Array.from(set);
+      }, [categories, services]);
+
+      useEffect(() => {
+        if (!allCats.includes(category) && allCats[0]) {
+          setCategory(allCats[0]);
+        }
+      }, [allCats, category]);
+
+      const addCategory = () => {
+        const trimmed = newCategory.trim();
+        if (!trimmed) return;
+        if (!allCats.includes(trimmed)) {
+          setCategories((prev) => [...(prev || DEFAULT_CATEGORIES), trimmed]);
+        }
+        setCategory(trimmed);
+        setNewCategory('');
+      };
+
+      const removeCategory = (cat) => {
+        if (cat === '產品') return;
+        setCategories((prev) => (prev || DEFAULT_CATEGORIES).filter((c) => c !== cat));
+      };
 
       const addSrv = () => {
         if (!name.trim()) return;
@@ -1533,12 +1603,22 @@
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
           h('div', { className: 'font-black text-sm' }, '服務項目與產品管理'),
+          h('div', { className: 'p-3 rounded-xl bg-[#fcfaf7] border border-[#e6dcd0] space-y-2' },
+            h('div', { className: 'text-[#6e5540]' }, '自訂分類（新增後可於下方項目選擇）'),
+            h('div', { className: 'flex flex-wrap gap-1.5 items-center' },
+              allCats.map((cat) => h('span', { key: cat, className: 'inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#e0d5c8]' },
+                cat,
+                cat !== '產品' && allCats.length > 1 && h('button', { type: 'button', onClick: () => removeCategory(cat), className: 'text-red-500 ml-0.5' }, '×')
+              ))
+            ),
+            h('div', { className: 'flex gap-2' },
+              h('input', { value: newCategory, onChange: (e) => setNewCategory(e.target.value), placeholder: '輸入新分類（例如：熱蠟除毛、手足保養）', className: 'flex-1 rounded-xl border bg-white px-3 py-1.5' }),
+              h('button', { type: 'button', onClick: addCategory, className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white font-black' }, '+ 新增分類')
+            )
+          ),
           h('div', { className: 'flex flex-wrap gap-2' },
             h('select', { value: category, onChange: (e) => setCategory(e.target.value), className: 'rounded-xl border px-2 py-2' },
-              h('option', { value: '美甲' }, '美甲'),
-              h('option', { value: '美睫' }, '美睫'),
-              h('option', { value: '紋繡' }, '紋繡'),
-              h('option', { value: '產品' }, '產品')
+              allCats.map((cat) => h('option', { key: cat, value: cat }, cat))
             ),
             h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: '項目名稱', className: 'flex-1 min-w-[120px] rounded-xl border px-3 py-2' }),
             h('input', { type: 'number', value: price, onChange: (e) => setPrice(e.target.value), placeholder: '價格', className: 'w-24 rounded-xl border px-3 py-2' }),
@@ -1551,10 +1631,7 @@
                 onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, category: e.target.value, isProduct: e.target.value === '產品' } : x))),
                 className: 'rounded-lg border bg-white px-2 py-1',
               },
-                h('option', { value: '美甲' }, '美甲'),
-                h('option', { value: '美睫' }, '美睫'),
-                h('option', { value: '紋繡' }, '紋繡'),
-                h('option', { value: '產品' }, '產品')
+                allCats.map((cat) => h('option', { key: cat, value: cat }, cat))
               ),
               h('input', {
                 value: s.name,
@@ -1641,6 +1718,7 @@
     function App() {
       const initial = useMemo(() => loadInitial(), []);
       const [employees, setEmployees] = useState(initial?.employees || DEFAULT_EMPLOYEES);
+      const [categories, setCategories] = useState(initial?.categories || DEFAULT_CATEGORIES);
       const [services, setServices] = useState(initial?.services || DEFAULT_SERVICES);
       const [customers, setCustomers] = useState(initial?.customers || DEFAULT_CUSTOMERS);
       const [appointments, setAppointments] = useState(initial?.appointments || []);
@@ -1686,6 +1764,7 @@
               const d = snap.data();
               isRemoteUpdateRef.current = true;
               if (Array.isArray(d.employees)) setEmployees(d.employees);
+              if (Array.isArray(d.categories)) setCategories(d.categories);
               if (Array.isArray(d.services)) setServices(d.services);
               if (Array.isArray(d.customers)) setCustomers(d.customers);
               if (Array.isArray(d.appointments)) setAppointments(d.appointments);
@@ -1706,7 +1785,7 @@
 
       useEffect(() => {
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify({ employees, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, currentUserId }));
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({ employees, categories, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, currentUserId }));
         } catch (_) {}
         if (!CLOUD_DOC_REF || !cloudReadyRef.current) return;
         if (isRemoteUpdateRef.current) {
@@ -1714,10 +1793,10 @@
           return;
         }
         const t = setTimeout(() => {
-          setDoc(CLOUD_DOC_REF, { employees, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+          setDoc(CLOUD_DOC_REF, { employees, categories, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, updatedAt: Date.now() }, { merge: true }).catch(() => {});
         }, 300);
         return () => clearTimeout(t);
-      }, [employees, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, currentUserId]);
+      }, [employees, categories, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, currentUserId]);
 
       if (!currentUser) {
         return h(LoginView, {
@@ -1822,6 +1901,8 @@
             activeTab === 'settings' && isAdmin && h(SettingsView, {
               services,
               setServices,
+              categories,
+              setCategories,
               topupPlans,
               setTopupPlans,
               onClearTestData: ({ resetCustomers }) => {
