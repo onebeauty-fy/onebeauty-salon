@@ -1554,18 +1554,15 @@
       );
     }
 
-    function SettingsView({ services, setServices, categories, setCategories, topupPlans, setTopupPlans, onClearTestData }) {
+    function SettingsView({ services, setServices, categories, setCategories, topupPlans, setTopupPlans }) {
       const [name, setName] = useState('');
       const [price, setPrice] = useState('');
       const [category, setCategory] = useState(categories[0] || '美甲');
       const [newCategory, setNewCategory] = useState('');
       const [newTpAmt, setNewTpAmt] = useState('');
       const [newTpBonus, setNewTpBonus] = useState('');
-      const [openCleanup, setOpenCleanup] = useState(false);
-      const [confirmTestClear, setConfirmTestClear] = useState(false);
-      const [resetCustomersToo, setResetCustomersToo] = useState(false);
-      const [clearNotice, setClearNotice] = useState('');
-
+      const [pendingDeleteService, setPendingDeleteService] = useState(null);
+      const [expandedCats, setExpandedCats] = useState({});
       const allCats = useMemo(() => {
         const set = new Set([...(categories || DEFAULT_CATEGORIES), ...services.map((s) => s.category).filter(Boolean)]);
         if (!set.has('產品')) set.add('產品');
@@ -1578,6 +1575,10 @@
         }
       }, [allCats, category]);
 
+      const toggleCat = (cat) => {
+        setExpandedCats((prev) => ({ ...prev, [cat]: !prev[cat] }));
+      };
+
       const addCategory = () => {
         const trimmed = newCategory.trim();
         if (!trimmed) return;
@@ -1585,6 +1586,7 @@
           setCategories((prev) => [...(prev || DEFAULT_CATEGORIES), trimmed]);
         }
         setCategory(trimmed);
+        setExpandedCats((prev) => ({ ...prev, [trimmed]: true }));
         setNewCategory('');
       };
 
@@ -1596,8 +1598,28 @@
       const addSrv = () => {
         if (!name.trim()) return;
         setServices((prev) => [...prev, { id: `srv_${Date.now()}`, category, name: name.trim(), price: Number(price || 0), duration: 60, isProduct: category === '產品' }]);
+        setExpandedCats((prev) => ({ ...prev, [category]: true }));
         setName('');
         setPrice('');
+      };
+
+      const moveServiceInCategory = (serviceId, cat, dir) => {
+        setServices((prev) => {
+          const indices = [];
+          prev.forEach((s, i) => {
+            if ((s.category || '未分類') === cat) indices.push(i);
+          });
+          const pos = indices.findIndex((i) => prev[i].id === serviceId);
+          const targetPos = pos + dir;
+          if (pos === -1 || targetPos < 0 || targetPos >= indices.length) return prev;
+          const next = [...prev];
+          const iA = indices[pos];
+          const iB = indices[targetPos];
+          const tmp = next[iA];
+          next[iA] = next[iB];
+          next[iB] = tmp;
+          return next;
+        });
       };
 
       return h('div', { className: 'space-y-4 text-xs font-bold' },
@@ -1624,29 +1646,83 @@
             h('input', { type: 'number', value: price, onChange: (e) => setPrice(e.target.value), placeholder: '價格', className: 'w-24 rounded-xl border px-3 py-2' }),
             h('button', { type: 'button', onClick: addSrv, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增')
           ),
-          h('div', { className: 'space-y-1.5' },
-            services.map((s) => h('div', { key: s.id, className: 'flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-[#faf6f0]' },
-              h('select', {
-                value: s.category,
-                onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, category: e.target.value, isProduct: e.target.value === '產品' } : x))),
-                className: 'rounded-lg border bg-white px-2 py-1',
-              },
-                allCats.map((cat) => h('option', { key: cat, value: cat }, cat))
-              ),
-              h('input', {
-                value: s.name,
-                onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, name: e.target.value } : x))),
-                className: 'flex-1 min-w-[120px] rounded-lg border bg-white px-2 py-1',
-              }),
-              '$',
-              h('input', {
-                type: 'number',
-                value: s.price,
-                onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, price: Number(e.target.value) } : x))),
-                className: 'w-20 rounded-lg border bg-white px-2 py-1 text-right',
-              }),
-              h('button', { type: 'button', onClick: () => setServices((p) => p.filter((x) => x.id !== s.id)), className: 'text-red-500' }, '刪除')
-            ))
+          h('div', { className: 'space-y-2' },
+            allCats.map((cat) => {
+              const catItems = services.filter((s) => (s.category || '未分類') === cat);
+              const isOpen = Boolean(expandedCats[cat]);
+              return h('div', { key: cat, className: 'rounded-xl border border-[#e6dcd0] overflow-hidden bg-white' },
+                h('button', {
+                  type: 'button',
+                  onClick: () => toggleCat(cat),
+                  className: 'w-full px-3 py-2.5 bg-[#faf6f0] flex items-center justify-between text-left hover:bg-[#f3ece2] transition',
+                },
+                  h('span', { className: 'font-black text-sm text-[#4e3827]' }, cat),
+                  h('div', { className: 'flex items-center gap-2 text-[11px] text-[#8c6b4f]' },
+                    h('span', { className: 'px-2 py-0.5 rounded-full bg-white border border-[#e6dcd0]' }, `${catItems.length} 項`),
+                    h('span', null, isOpen ? '收合 ▲' : '展開 ▼')
+                  )
+                ),
+                isOpen && h('div', { className: 'p-2.5 space-y-1.5 border-t border-[#e6dcd0]' },
+                  catItems.length === 0
+                    ? h('div', { className: 'py-3 text-center text-[#9c826b]' }, '此分類目前尚無細項，可於上方選擇此分類新增。')
+                    : catItems.map((s, idx) => h('div', { key: s.id, className: 'flex flex-wrap items-center gap-2 p-2 rounded-xl bg-[#fcfaf7] border border-[#f0e8de]' },
+                        h('div', { className: 'flex items-center gap-1' },
+                          h('button', {
+                            type: 'button',
+                            disabled: idx === 0,
+                            onClick: () => moveServiceInCategory(s.id, cat, -1),
+                            className: `px-1.5 py-1 rounded-lg border bg-white text-[10px] ${idx === 0 ? 'opacity-30' : 'hover:bg-[#f0e8de]'}`,
+                            title: '上移',
+                          }, '▲'),
+                          h('button', {
+                            type: 'button',
+                            disabled: idx === catItems.length - 1,
+                            onClick: () => moveServiceInCategory(s.id, cat, 1),
+                            className: `px-1.5 py-1 rounded-lg border bg-white text-[10px] ${idx === catItems.length - 1 ? 'opacity-30' : 'hover:bg-[#f0e8de]'}`,
+                            title: '下移',
+                          }, '▼')
+                        ),
+                        h('select', {
+                          value: s.category,
+                          onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, category: e.target.value, isProduct: e.target.value === '產品' } : x))),
+                          className: 'rounded-lg border bg-white px-2 py-1',
+                        },
+                          allCats.map((cOpt) => h('option', { key: cOpt, value: cOpt }, cOpt))
+                        ),
+                        h('input', {
+                          value: s.name,
+                          onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, name: e.target.value } : x))),
+                          className: 'flex-1 min-w-[120px] rounded-lg border bg-white px-2 py-1',
+                        }),
+                        '$',
+                        h('input', {
+                          type: 'number',
+                          value: s.price,
+                          onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, price: Number(e.target.value) } : x))),
+                          className: 'w-20 rounded-lg border bg-white px-2 py-1 text-right',
+                        }),
+                        h('button', { type: 'button', onClick: () => setPendingDeleteService(s), className: 'text-red-500' }, '刪除')
+                      ))
+                )
+              );
+            })
+          )
+        ),
+        pendingDeleteService && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
+            h('div', { className: 'font-black text-sm text-center' }, `確定刪除項目「${pendingDeleteService.name}」？`),
+            h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, '刪除後不會影響既有預約與結帳歷史紀錄。'),
+            h('div', { className: 'flex gap-2' },
+              h('button', { type: 'button', onClick: () => setPendingDeleteService(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
+              h('button', {
+                type: 'button',
+                onClick: () => {
+                  setServices((p) => p.filter((x) => x.id !== pendingDeleteService.id));
+                  setPendingDeleteService(null);
+                },
+                className: 'flex-1 py-2 rounded-xl bg-red-600 text-white font-black',
+              }, '確定刪除')
+            )
           )
         ),
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
@@ -1656,147 +1732,128 @@
             h('input', { type: 'number', value: newTpBonus, onChange: (e) => setNewTpBonus(e.target.value), placeholder: '贈送金額', className: 'w-28 rounded-xl border px-3 py-1.5' }),
             h('button', {
               type: 'button',
-              onClick: () => { if (!Number(newTpAmt)) return; setTopupPlans((p) => [...p, { id: `tp_${Date.now()}`, amount: Number(newTpAmt), bonus: Number(newTpBonus || 0) }]); setNewTpAmt(''); setNewTpBonus(''); },
+              onClick: () => {
+                if (!Number(newTpAmt)) return;
+                setTopupPlans((p) => [...p, { id: `tp_${Date.now()}`, amount: Number(newTpAmt), bonus: Number(newTpBonus || 0) }]);
+                setNewTpAmt('');
+                setNewTpBonus('');
+              },
               className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white font-black',
             }, '新增方案')
           ),
-          topupPlans.map((tp) => h('div', { key: tp.id, className: 'flex items-center justify-between p-2.5 rounded-xl bg-[#faf6f0]' },
-            h('span', null, `儲 $${tp.amount} 送 $${tp.bonus}`),
-            h('button', { type: 'button', onClick: () => setTopupPlans((p) => p.filter((x) => x.id !== tp.id)), className: 'text-red-500' }, '刪除')
-          ))
-        ),
-        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
-          h('button', {
-            type: 'button',
-            onClick: () => setOpenCleanup((v) => !v),
-            className: 'w-full flex items-center justify-between font-black text-sm text-[#4e3827]',
-          },
-            h('span', null, '系統維護與資料清理'),
-            h('span', { className: 'text-xs text-[#8c6b4f]' }, openCleanup ? '收合 ▲' : '展開 ▼')
-          ),
-          openCleanup && h('div', { className: 'space-y-2 pt-1' },
-            h('div', { className: 'flex flex-wrap gap-2' },
-              h('button', {
-                type: 'button',
-                onClick: () => { setResetCustomersToo(false); setConfirmTestClear(true); },
-                className: 'px-4 py-2 rounded-xl bg-amber-600 text-white font-black',
-              }, '一鍵清除假資料（預約/結帳/休假/日記帳）'),
-              h('button', {
-                type: 'button',
-                onClick: () => { try { localStorage.removeItem(STORAGE_KEY); } catch (_) {} location.reload(); },
-                className: 'px-4 py-2 rounded-xl bg-red-600 text-white font-black',
-              }, '清除本機快取並重整')
-            ),
-            clearNotice && h('div', { className: 'text-emerald-700 font-black' }, clearNotice)
-          )
-        ),
-        confirmTestClear && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
-          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border border-[#e6dcd0]' },
-            h('div', { className: 'font-black text-sm text-center' }, '確定一鍵清除假資料？'),
-            h('div', { className: 'text-[11px] text-[#6e5540] leading-relaxed' }, '將清空所有預約、結帳紀錄、休假／公休標記與日記帳，並同步更新雲端（人員、服務項目、儲值方案會保留）。'),
-            h('label', { className: 'flex items-center gap-2 text-[11px] text-[#6e5540] cursor-pointer' },
-              h('input', { type: 'checkbox', checked: resetCustomersToo, onChange: (e) => setResetCustomersToo(e.target.checked) }),
-              '同時還原預設顧客名單與儲值餘額'
-            ),
-            h('div', { className: 'flex gap-2 pt-1' },
-              h('button', { type: 'button', onClick: () => setConfirmTestClear(false), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
-              h('button', {
-                type: 'button',
-                onClick: () => {
-                  if (onClearTestData) onClearTestData({ resetCustomers: resetCustomersToo });
-                  setConfirmTestClear(false);
-                  setClearNotice('已一鍵清除假資料並同步至雲端。');
-                },
-                className: 'flex-1 py-2 rounded-xl bg-amber-600 text-white font-black',
-              }, '確定清除')
-            )
+          h('div', { className: 'flex flex-wrap gap-2' },
+            topupPlans.map((tp) => h('span', { key: tp.id, className: 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#faf6f0] border' },
+              `儲 $${tp.amount} 送 $${tp.bonus}`,
+              h('button', { type: 'button', onClick: () => setTopupPlans((p) => p.filter((x) => x.id !== tp.id)), className: 'text-red-500' }, '×')
+            ))
           )
         )
       );
     }
 
     function App() {
-      const initial = useMemo(() => loadInitial(), []);
-      const [employees, setEmployees] = useState(initial?.employees || DEFAULT_EMPLOYEES);
-      const [categories, setCategories] = useState(initial?.categories || DEFAULT_CATEGORIES);
-      const [services, setServices] = useState(initial?.services || DEFAULT_SERVICES);
-      const [customers, setCustomers] = useState(initial?.customers || DEFAULT_CUSTOMERS);
-      const [appointments, setAppointments] = useState(initial?.appointments || []);
-      const [checkouts, setCheckouts] = useState(initial?.checkouts || []);
-      const [daysOff, setDaysOff] = useState(initial?.daysOff || []);
-      const [ledger, setLedger] = useState(initial?.ledger || []);
-      const [topupPlans, setTopupPlans] = useState(initial?.topupPlans || DEFAULT_TOPUP_PLANS);
-      const [promo, setPromo] = useState(initial?.promo || DEFAULT_PROMO);
-      const [storeBonus, setStoreBonus] = useState(initial?.storeBonus || DEFAULT_STORE_BONUS);
-      const [personalBonus, setPersonalBonus] = useState(initial?.personalBonus || DEFAULT_PERSONAL_BONUS);
+      const init = useMemo(() => loadInitial(), []);
+      const [employees, setEmployees] = useState(() => (Array.isArray(init?.employees) && init.employees.length > 0 ? init.employees : DEFAULT_EMPLOYEES));
+      const [services, setServices] = useState(() => (Array.isArray(init?.services) ? init.services : DEFAULT_SERVICES));
+      const [categories, setCategories] = useState(() => (Array.isArray(init?.categories) && init.categories.length > 0 ? init.categories : DEFAULT_CATEGORIES));
+      const [customers, setCustomers] = useState(() => (Array.isArray(init?.customers) ? init.customers : DEFAULT_CUSTOMERS));
+      const [topupPlans, setTopupPlans] = useState(() => (Array.isArray(init?.topupPlans) ? init.topupPlans : DEFAULT_TOPUP_PLANS));
+      const [appointments, setAppointments] = useState(() => (Array.isArray(init?.appointments) ? init.appointments : []));
+      const [checkouts, setCheckouts] = useState(() => (Array.isArray(init?.checkouts) ? init.checkouts : []));
+      const [daysOff, setDaysOff] = useState(() => (Array.isArray(init?.daysOff) ? init.daysOff : []));
+      const [ledger, setLedger] = useState(() => (Array.isArray(init?.ledger) ? init.ledger : []));
+      const [promo, setPromo] = useState(() => init?.promo || DEFAULT_PROMO);
+      const [storeBonus, setStoreBonus] = useState(() => init?.storeBonus || DEFAULT_STORE_BONUS);
+      const [personalBonus, setPersonalBonus] = useState(() => init?.personalBonus || DEFAULT_PERSONAL_BONUS);
 
-      const [currentUserId, setCurrentUserId] = useState(initial?.currentUserId || null);
-      const currentUser = useMemo(() => employees.find((e) => e.id === currentUserId) || null, [employees, currentUserId]);
+      const [cloudReady, setCloudReady] = useState(false);
+      const [cloudStatus, setCloudStatus] = useState(db ? '連線中...' : '本機模式');
+      const skipNextUpload = useRef(false);
+
+      const [currentUser, setCurrentUser] = useState(null);
+      const [loginSelectedId, setLoginSelectedId] = useState(() => employees[0]?.id || 'emp_1');
+      const [loginPassword, setLoginPassword] = useState('');
+      const [loginError, setLoginError] = useState('');
+
       const [activeTab, setActiveTab] = useState('calendar');
-      const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
       const [selectedDate, setSelectedDate] = useState(todayStr());
       const [aptModalOpen, setAptModalOpen] = useState(false);
       const [editingApt, setEditingApt] = useState(null);
       const [checkoutApt, setCheckoutApt] = useState(null);
-
-      const cloudReadyRef = useRef(false);
-      const isRemoteUpdateRef = useRef(false);
-
-      const [loginSelectedId, setLoginSelectedId] = useState(employees[0]?.id || '');
-      const [loginPassword, setLoginPassword] = useState('');
-      const [loginError, setLoginError] = useState('');
-
-      useEffect(() => {
-        if (!employees.some((e) => e.id === loginSelectedId) && employees[0]) {
-          setLoginSelectedId(employees[0].id);
-        }
-      }, [employees, loginSelectedId]);
+      const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
       useEffect(() => {
         if (!CLOUD_DOC_REF) {
-          cloudReadyRef.current = true;
-          return undefined;
+          setCloudReady(true);
+          return;
         }
         const unsub = onSnapshot(
           CLOUD_DOC_REF,
           (snap) => {
             if (snap.exists()) {
               const d = snap.data();
-              isRemoteUpdateRef.current = true;
-              if (Array.isArray(d.employees)) setEmployees(d.employees);
-              if (Array.isArray(d.categories)) setCategories(d.categories);
+              skipNextUpload.current = true;
+              if (Array.isArray(d.employees) && d.employees.length > 0) setEmployees(d.employees);
               if (Array.isArray(d.services)) setServices(d.services);
+              if (Array.isArray(d.categories) && d.categories.length > 0) setCategories(d.categories);
               if (Array.isArray(d.customers)) setCustomers(d.customers);
+              if (Array.isArray(d.topupPlans)) setTopupPlans(d.topupPlans);
               if (Array.isArray(d.appointments)) setAppointments(d.appointments);
               if (Array.isArray(d.checkouts)) setCheckouts(d.checkouts);
               if (Array.isArray(d.daysOff)) setDaysOff(d.daysOff);
               if (Array.isArray(d.ledger)) setLedger(d.ledger);
-              if (Array.isArray(d.topupPlans)) setTopupPlans(d.topupPlans);
               if (d.promo) setPromo(d.promo);
               if (d.storeBonus) setStoreBonus(d.storeBonus);
               if (d.personalBonus) setPersonalBonus(d.personalBonus);
             }
-            cloudReadyRef.current = true;
+            setCloudStatus('雲端已同步');
+            setCloudReady(true);
           },
-          () => { cloudReadyRef.current = true; }
+          () => {
+            setCloudStatus('同步離線（本機）');
+            setCloudReady(true);
+          }
         );
         return () => unsub();
       }, []);
 
       useEffect(() => {
+        const payload = { employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus };
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify({ employees, categories, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, currentUserId }));
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
         } catch (_) {}
-        if (!CLOUD_DOC_REF || !cloudReadyRef.current) return;
-        if (isRemoteUpdateRef.current) {
-          isRemoteUpdateRef.current = false;
+        if (!cloudReady || !CLOUD_DOC_REF) return;
+        if (skipNextUpload.current) {
+          skipNextUpload.current = false;
           return;
         }
-        const t = setTimeout(() => {
-          setDoc(CLOUD_DOC_REF, { employees, categories, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, updatedAt: Date.now() }, { merge: true }).catch(() => {});
-        }, 300);
-        return () => clearTimeout(t);
-      }, [employees, categories, services, customers, appointments, checkouts, daysOff, ledger, topupPlans, promo, storeBonus, personalBonus, currentUserId]);
+        setDoc(CLOUD_DOC_REF, payload)
+          .then(() => setCloudStatus('雲端已同步'))
+          .catch(() => setCloudStatus('雲端寫入失敗'));
+      }, [cloudReady, employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus]);
+
+      const visibleEmployees = useMemo(() => employees.filter((e) => e.showInCalendar !== false), [employees]);
+
+      const handleLogin = (e) => {
+        e.preventDefault();
+        const emp = employees.find((x) => x.id === loginSelectedId);
+        if (!emp || emp.password !== loginPassword) {
+          setLoginError('密碼錯誤，請再試一次');
+          return;
+        }
+        setCurrentUser(emp);
+        setLoginPassword('');
+        setLoginError('');
+      };
+
+      const saveApt = (apt) => {
+        setAppointments((prev) => {
+          const exists = prev.some((a) => a.id === apt.id);
+          return exists ? prev.map((a) => (a.id === apt.id ? apt : a)) : [...prev, apt];
+        });
+        setAptModalOpen(false);
+        setEditingApt(null);
+      };
 
       if (!currentUser) {
         return h(LoginView, {
@@ -1804,120 +1861,82 @@
           selectedId: loginSelectedId,
           password: loginPassword,
           error: loginError,
-          onSelectId: (id) => { setLoginSelectedId(id); setLoginError(''); },
-          onChangePassword: (val) => { setLoginPassword(val); setLoginError(''); },
-          onSubmit: (e) => {
-            e.preventDefault();
-            const emp = employees.find((x) => x.id === loginSelectedId);
-            if (!emp || emp.password !== loginPassword) {
-              setLoginError('密碼錯誤，請重新輸入');
-              return;
-            }
-            setLoginPassword('');
-            setLoginError('');
-            setCurrentUserId(emp.id);
-            setActiveTab('calendar');
-          },
+          onSelectId: setLoginSelectedId,
+          onChangePassword: setLoginPassword,
+          onSubmit: handleLogin,
         });
       }
 
       const isAdmin = currentUser.role === 'admin';
-      const visibleEmployees = employees.filter((e) => e.showInCalendar !== false);
-      const nav = isAdmin
+      const navItems = isAdmin
         ? [
-            ['calendar', '個人行事曆'], ['month', '月曆總覽'], ['daily', '每日預約'], ['checkout', '結帳管理'],
-            ['customers', '顧客管理'], ['wallet', '儲值管理'], ['ledger', '日記帳'], ['payroll', '業績薪酬'],
-            ['reports', '營運報表'], ['staff', '人員管理'], ['settings', '系統設定'],
+            ['calendar', '個人行事曆'],
+            ['month', '全店月曆'],
+            ['daily', '當日預約'],
+            ['checkout', '現場結帳'],
+            ['customers', '顧客名單'],
+            ['wallet', '儲值管理'],
+            ['ledger', '日記帳'],
+            ['payroll', '業績薪酬'],
+            ['reports', '營運報表'],
+            ['staff', '人員管理'],
+            ['settings', '系統設定'],
           ]
         : [
-            ['calendar', '個人行事曆'], ['month', '月曆總覽'], ['daily', '每日預約'], ['checkout', '結帳管理'],
-            ['customers', '顧客管理'], ['wallet', '儲值管理'], ['myPerformance', '我的業績'],
+            ['calendar', '個人行事曆'],
+            ['month', '全店月曆'],
+            ['daily', '當日預約'],
+            ['checkout', '現場結帳'],
+            ['customers', '顧客名單'],
+            ['wallet', '儲值管理'],
+            ['myPerformance', '我的業績'],
           ];
 
-      const saveApt = (apt) => {
-        setAppointments((prev) => {
-          const i = prev.findIndex((x) => x.id === apt.id);
-          if (i >= 0) {
-            const c = [...prev];
-            c[i] = apt;
-            return c;
-          }
-          return [...prev, apt];
-        });
-        setAptModalOpen(false);
-        setEditingApt(null);
-      };
+      const currentLabel = navItems.find(([k]) => k === activeTab)?.[1] || 'ONE BEAUTY SALON';
 
-      const renderNavButtons = (onPick) =>
-        nav.map(([id, label]) =>
-          h('button', {
-            key: id,
-            type: 'button',
-            onClick: () => { setActiveTab(id); if (onPick) onPick(); },
-            className: `w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${activeTab === id ? 'bg-[#8c6b4f] text-white shadow' : 'text-[#6e5540] hover:bg-[#faf6f0]'}`,
-          }, label)
-        );
-
-      return h('div', { className: 'min-h-screen bg-[#f7f2ec] text-[#4e3827] flex' },
-        h('aside', { className: 'hidden md:flex md:flex-col md:w-64 bg-white border-r border-[#e6dcd0] shrink-0' },
-          h('div', { className: 'p-5 border-b border-[#f0e8de] flex items-center gap-3' },
-            h('div', { className: 'w-10 h-10 rounded-2xl bg-gradient-to-br from-[#8c6b4f] to-[#c4a484] text-white font-black flex items-center justify-center shadow' }, 'OB'),
-            h('div', null, h('div', { className: 'font-black text-sm tracking-wide' }, 'ONE BEAUTY'), h('div', { className: 'text-[10px] font-bold text-[#9c826b]' }, 'SALON 門市營運系統'))
+      return h('div', { className: 'min-h-screen flex bg-[#f7f2ec] text-[#4e3827]' },
+        mobileMenuOpen && h('div', { className: 'fixed inset-0 z-40 bg-black/40 md:hidden', onClick: () => setMobileMenuOpen(false) }),
+        h('aside', { className: `fixed md:static inset-y-0 left-0 z-50 w-56 bg-white border-r border-[#e6dcd0] flex flex-col transform transition-transform ${mobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}` },
+          h('div', { className: 'p-4 border-b border-[#f0e8de]' },
+            h('div', { className: 'font-black text-base text-[#8c6b4f]' }, 'ONE BEAUTY'),
+            h('div', { className: 'text-[11px] font-bold text-[#9c826b] mt-0.5' }, `${currentUser.name}（${isAdmin ? '管理者' : '設計師'}）`)
           ),
-          h('nav', { className: 'flex-1 p-3 space-y-1 overflow-y-auto' }, renderNavButtons()),
+          h('nav', { className: 'flex-1 p-3 space-y-1 overflow-y-auto' },
+            navItems.map(([key, label]) =>
+              h('button', {
+                key,
+                type: 'button',
+                onClick: () => { setActiveTab(key); setMobileMenuOpen(false); },
+                className: `w-full text-left px-3 py-2 rounded-xl text-xs font-black transition ${activeTab === key ? 'bg-[#8c6b4f] text-white shadow' : 'text-[#6e5540] hover:bg-[#faf6f0]'}`,
+              }, label)
+            )
+          ),
           h('div', { className: 'p-3 border-t border-[#f0e8de] space-y-2' },
-            h('div', { className: 'px-3 py-2 rounded-xl bg-[#faf6f0] flex items-center justify-between text-xs font-bold' }, h('span', null, currentUser.name), h('span', { className: 'px-2 py-0.5 rounded-full bg-white text-[#8c6b4f] border border-[#e6dcd0]' }, isAdmin ? '管理者' : '設計師')),
-            h('button', { type: 'button', onClick: () => setCurrentUserId(null), className: 'w-full py-2 rounded-xl border border-[#e0d5c8] text-xs font-bold text-[#6e5540] hover:bg-[#faf6f0]' }, '登出')
+            h('div', { className: 'text-[10px] font-bold text-center text-[#9c826b]' }, cloudStatus),
+            h('button', { type: 'button', onClick: () => setCurrentUser(null), className: 'w-full py-2 rounded-xl border border-[#e0d5c8] text-xs font-black text-[#6e5540] hover:bg-[#faf6f0]' }, '登出')
           )
         ),
-        mobileMenuOpen && h('div', { className: 'fixed inset-0 z-50 md:hidden flex' },
-          h('div', { className: 'w-64 bg-white h-full flex flex-col shadow-2xl' },
-            h('div', { className: 'p-4 border-b border-[#f0e8de] flex items-center justify-between' }, h('span', { className: 'font-black text-sm' }, 'ONE BEAUTY SALON'), h('button', { type: 'button', onClick: () => setMobileMenuOpen(false) }, '✕')),
-            h('nav', { className: 'flex-1 p-3 space-y-1 overflow-y-auto' }, renderNavButtons(() => setMobileMenuOpen(false))),
-            h('div', { className: 'p-3 border-t border-[#f0e8de]' }, h('button', { type: 'button', onClick: () => { setMobileMenuOpen(false); setCurrentUserId(null); }, className: 'w-full py-2 rounded-xl border text-xs font-bold' }, `登出 (${currentUser.name})`))
-          ),
-          h('div', { className: 'flex-1 bg-black/40', onClick: () => setMobileMenuOpen(false) })
-        ),
-        h('div', { className: 'flex-1 flex flex-col min-w-0' },
-          h('header', { className: 'bg-white border-b border-[#e6dcd0] px-4 py-3 flex items-center justify-between sticky top-0 z-20' },
-            h('div', { className: 'flex items-center gap-3' },
-              h('button', { type: 'button', onClick: () => setMobileMenuOpen(true), className: 'md:hidden p-1.5 rounded-lg bg-[#faf6f0] font-black' }, '☰'),
-              h('h1', { className: 'font-black text-base' }, nav.find(([id]) => id === activeTab)?.[1] || 'ONE BEAUTY SALON')
+        h('main', { className: 'flex-1 min-w-0 flex flex-col' },
+          h('header', { className: 'bg-white border-b border-[#e6dcd0] px-4 py-3 flex items-center justify-between gap-2 sticky top-0 z-30' },
+            h('div', { className: 'flex items-center gap-2' },
+              h('button', { type: 'button', onClick: () => setMobileMenuOpen(true), className: 'md:hidden px-2.5 py-1.5 rounded-lg border border-[#e0d5c8] text-sm font-black' }, '☰'),
+              h('h2', { className: 'font-black text-base' }, currentLabel)
             ),
-            (activeTab === 'calendar' || activeTab === 'month' || activeTab === 'daily') && h('button', { type: 'button', onClick: () => { setEditingApt(null); setAptModalOpen(true); }, className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white text-xs font-black shadow' }, '+ 新增預約')
+            h('button', { type: 'button', onClick: () => { setEditingApt(null); setAptModalOpen(true); }, className: 'px-3.5 py-2 rounded-xl bg-[#8c6b4f] text-white text-xs font-black shadow' }, '+ 新增預約')
           ),
-          h('main', { className: 'flex-1 p-3 md:p-6 overflow-y-auto max-w-6xl w-full mx-auto' },
-            activeTab === 'calendar' && h(PersonalCalendarView, { date: selectedDate, setDate: setSelectedDate, employees: visibleEmployees, appointments, daysOff, onEdit: (apt) => { setEditingApt(apt); setAptModalOpen(true); } }),
-            activeTab === 'month' && h(MonthCalendarView, { selectedDate, setSelectedDate, employees: visibleEmployees, appointments, daysOff, setDaysOff, currentUser, onEdit: (apt) => { setEditingApt(apt); setAptModalOpen(true); } }),
-            activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, onEdit: (apt) => { setEditingApt(apt); setAptModalOpen(true); }, onCheckout: (apt) => { setCheckoutApt(apt); setActiveTab('checkout'); } }),
-            activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, isAdmin, onDone: () => setActiveTab('daily') }),
+          h('div', { className: 'p-3 md:p-5 flex-1 overflow-y-auto' },
+            activeTab === 'calendar' && h(PersonalCalendarView, { date: selectedDate, setDate: setSelectedDate, employees: visibleEmployees, appointments, daysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
+            activeTab === 'month' && h(MonthCalendarView, { selectedDate, setSelectedDate, employees: visibleEmployees, appointments, daysOff, setDaysOff, currentUser, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
+            activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); }, onCheckout: (a) => { setCheckoutApt(a); setActiveTab('checkout'); } }),
+            activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, isAdmin, onDone: () => {} }),
             activeTab === 'customers' && h(CustomersView, { customers, setCustomers, checkouts, employees }),
             activeTab === 'wallet' && h(WalletView, { customers, setCustomers, topupPlans, setTopupPlans, isAdmin }),
             activeTab === 'ledger' && isAdmin && h(LedgerView, { ledger, setLedger }),
             activeTab === 'payroll' && isAdmin && h(PayrollView, { employees, checkouts, promo, storeBonus, personalBonus }),
-            activeTab === 'myPerformance' && !isAdmin && h(MyPerformanceView, { currentUser, checkouts, promo, storeBonus, personalBonus }),
+            activeTab === 'myPerformance' && h(MyPerformanceView, { currentUser, checkouts, promo, storeBonus, personalBonus }),
             activeTab === 'reports' && isAdmin && h(ReportsView, { checkouts }),
             activeTab === 'staff' && isAdmin && h(StaffView, { employees, setEmployees, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus }),
-            activeTab === 'settings' && isAdmin && h(SettingsView, {
-              services,
-              setServices,
-              categories,
-              setCategories,
-              topupPlans,
-              setTopupPlans,
-              onClearTestData: ({ resetCustomers }) => {
-                setAppointments([]);
-                setCheckouts([]);
-                setDaysOff([]);
-                setLedger([]);
-                setCheckoutApt(null);
-                setEditingApt(null);
-                setAptModalOpen(false);
-                if (resetCustomers) {
-                  setCustomers(DEFAULT_CUSTOMERS);
-                }
-              },
-            })
+            activeTab === 'settings' && isAdmin && h(SettingsView, { services, setServices, categories, setCategories, topupPlans, setTopupPlans })
           )
         ),
         aptModalOpen && h(AppointmentModal, {
