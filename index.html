@@ -310,6 +310,49 @@
       };
     }
 
+    function calcEmpDailySummary(emp, dayCheckouts) {
+      let designatedCount = 0;
+      let designatedSales = 0;
+      let nonDesignatedCount = 0;
+      let nonDesignatedSales = 0;
+      let discountDeduct = 0;
+
+      dayCheckouts.forEach((c) => {
+        const srvItems = (c.items || []).filter((i) => !i.isProduct);
+        const mySrvItems = srvItems.filter((i) => i.designerId === emp.id);
+
+        mySrvItems.forEach((it) => {
+          const price = Number(it.price || 0);
+          if (it.isDesignated) {
+            designatedCount += 1;
+            designatedSales += price;
+          } else {
+            nonDesignatedCount += 1;
+            nonDesignatedSales += price;
+          }
+        });
+
+        const custDiscAmt = Number(c.customDiscountAmount || 0);
+        if (custDiscAmt > 0 && c.customDiscountBearer === 'designer' && mySrvItems.length > 0) {
+          const totalSrvPrice = srvItems.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
+          const mySrvPrice = mySrvItems.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
+          const share = totalSrvPrice > 0 ? mySrvPrice / totalSrvPrice : 1;
+          discountDeduct += Math.round(custDiscAmt * share);
+        }
+      });
+
+      const rawTotal = designatedSales + nonDesignatedSales;
+      return {
+        designatedCount,
+        designatedSales,
+        nonDesignatedCount,
+        nonDesignatedSales,
+        discountDeduct,
+        rawTotal,
+        totalSales: Math.max(0, rawTotal - discountDeduct),
+      };
+    }
+
     function LoginView({ employees, selectedId, password, error, onSelectId, onChangePassword, onSubmit }) {
       return h('div', { className: 'min-h-screen bg-[#f7f2ec] flex items-center justify-center p-4' },
         h('form', { onSubmit, className: 'bg-white w-full max-w-sm rounded-3xl p-6 shadow-xl border border-[#e6dcd0] space-y-5' },
@@ -1275,10 +1318,30 @@
 
     function PayrollView({ employees, checkouts, promo, storeBonus, personalBonus }) {
       const [month, setMonth] = useState(currentMonthStr());
+      const [queryDate, setQueryDate] = useState(todayStr());
       const mc = useMemo(() => checkouts.filter((c) => (c.date || '').startsWith(month)), [checkouts, month]);
+      const dc = useMemo(() => checkouts.filter((c) => c.date === queryDate), [checkouts, queryDate]);
       return h('div', { className: 'space-y-4' },
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3 text-xs font-bold' },
+          h('div', { className: 'flex flex-wrap justify-between items-center gap-2' },
+            h('span', { className: 'font-black text-sm' }, '每日業績對帳（指定 / 不指定 / 總業績）'),
+            h('input', { type: 'date', value: queryDate, onChange: (e) => setQueryDate(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 text-xs font-bold' })
+          ),
+          h('div', { className: 'grid md:grid-cols-3 gap-2.5' },
+            employees.map((e) => {
+              const ds = calcEmpDailySummary(e, dc);
+              return h('div', { key: `d_${e.id}`, className: 'p-3 rounded-xl bg-[#fcfaf7] border border-[#e6dcd0] space-y-1' },
+                h('div', { className: 'font-black text-sm' }, e.name),
+                h('div', { className: 'flex justify-between' }, h('span', null, `指定（${ds.designatedCount} 筆）`), h('span', null, `$${ds.designatedSales}`)),
+                h('div', { className: 'flex justify-between' }, h('span', null, `不指定（${ds.nonDesignatedCount} 筆）`), h('span', null, `$${ds.nonDesignatedSales}`)),
+                ds.discountDeduct > 0 && h('div', { className: 'flex justify-between text-amber-700' }, h('span', null, '設計師吸收折扣'), h('span', null, `-$${ds.discountDeduct}`)),
+                h('div', { className: 'flex justify-between pt-1 border-t border-[#e6dcd0] font-black text-[#8c6b4f]' }, h('span', null, '總業績'), h('span', null, `$${ds.totalSales}`))
+              );
+            })
+          )
+        ),
         h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' },
-          h('span', { className: 'font-black text-sm' }, '統計月份'),
+          h('span', { className: 'font-black text-sm' }, '月統計月份'),
           h('input', { type: 'month', value: month, onChange: (e) => setMonth(e.target.value), className: 'rounded-xl border px-3 py-1.5 text-xs font-bold' })
         ),
         h('div', { className: 'grid md:grid-cols-3 gap-3' },
@@ -1289,10 +1352,23 @@
 
     function MyPerformanceView({ currentUser, checkouts, promo, storeBonus, personalBonus }) {
       const [month, setMonth] = useState(currentMonthStr());
+      const [queryDate, setQueryDate] = useState(todayStr());
       const mc = useMemo(() => checkouts.filter((c) => (c.date || '').startsWith(month)), [checkouts, month]);
+      const dc = useMemo(() => checkouts.filter((c) => c.date === queryDate), [checkouts, queryDate]);
+      const ds = calcEmpDailySummary(currentUser, dc);
       return h('div', { className: 'space-y-4 max-w-md' },
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2 text-xs font-bold' },
+          h('div', { className: 'flex flex-wrap justify-between items-center gap-2' },
+            h('span', { className: 'font-black text-sm' }, '每日業績查詢'),
+            h('input', { type: 'date', value: queryDate, onChange: (e) => setQueryDate(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 text-xs font-bold' })
+          ),
+          h('div', { className: 'flex justify-between' }, h('span', null, `指定（${ds.designatedCount} 筆）`), h('span', null, `$${ds.designatedSales}`)),
+          h('div', { className: 'flex justify-between' }, h('span', null, `不指定（${ds.nonDesignatedCount} 筆）`), h('span', null, `$${ds.nonDesignatedSales}`)),
+          ds.discountDeduct > 0 && h('div', { className: 'flex justify-between text-amber-700' }, h('span', null, '吸收折扣'), h('span', null, `-$${ds.discountDeduct}`)),
+          h('div', { className: 'flex justify-between pt-1.5 border-t border-[#e6dcd0] font-black text-sm text-[#8c6b4f]' }, h('span', null, '總業績'), h('span', null, `$${ds.totalSales}`))
+        ),
         h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' },
-          h('span', { className: 'font-black text-sm' }, '統計月份'),
+          h('span', { className: 'font-black text-sm' }, '月統計月份'),
           h('input', { type: 'month', value: month, onChange: (e) => setMonth(e.target.value), className: 'rounded-xl border px-3 py-1.5 text-xs font-bold' })
         ),
         renderStatsBlock(currentUser, calcEmpStats(currentUser, mc, promo, storeBonus, personalBonus))
