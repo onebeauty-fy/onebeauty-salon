@@ -128,9 +128,9 @@
 
     const DEFAULT_CATEGORIES = ['美甲', '美睫', '紋繡', '產品'];
     const DEFAULT_EMPLOYEES = [
-      { id: 'emp_1', name: '萱萱', role: 'admin', password: '1111', color: '#D4A373', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
-      { id: 'emp_2', name: '婷婷', role: 'admin', password: '2222', color: '#A3B18A', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true },
-      { id: 'emp_3', name: '慈慈', role: 'designer', password: '3333', color: '#E5989B', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [{ keyword: '霧眉', rate: 60 }], showInCalendar: true },
+      { id: 'emp_1', name: '萱萱', role: 'admin', password: '1111', color: '#D4A373', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true, includeInPayroll: true },
+      { id: 'emp_2', name: '婷婷', role: 'admin', password: '2222', color: '#A3B18A', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true, includeInPayroll: true },
+      { id: 'emp_3', name: '慈慈', role: 'designer', password: '3333', color: '#E5989B', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [{ keyword: '霧眉', rate: 60 }], showInCalendar: true, includeInPayroll: true },
     ];
     const DEFAULT_SERVICES = [
       { id: 'srv_1', category: '美甲', name: '單色凝膠美甲', price: 1200, duration: 90, isProduct: false },
@@ -189,6 +189,19 @@
       } catch (_) {
         return null;
       }
+    }
+
+    function ConfirmModal({ title, desc, onCancel, onConfirm, confirmText }) {
+      return h('div', { className: 'fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4' },
+        h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border border-[#e6dcd0] shadow-xl' },
+          h('div', { className: 'font-black text-sm text-center text-[#4e3827]' }, title),
+          desc && h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, desc),
+          h('div', { className: 'flex gap-2 pt-1' },
+            h('button', { type: 'button', onClick: onCancel, className: 'flex-1 py-2 rounded-xl border border-[#e0d5c8] text-xs font-bold' }, '取消'),
+            h('button', { type: 'button', onClick: onConfirm, className: 'flex-1 py-2 rounded-xl bg-red-600 text-white font-black text-xs' }, confirmText || '確定刪除')
+          )
+        )
+      );
     }
 
     function calcEmpStats(emp, checkouts, promo, storeBonus, personalBonus) {
@@ -625,7 +638,7 @@
       );
     }
 
-    function AppointmentModal({ initialDate, apt, employees, allEmployees, services, customers, setCustomers, onClose, onSave, onDelete, onGoCheckout }) {
+    function AppointmentModal({ initialDate, apt, employees, allEmployees, services, categories, customers, setCustomers, onClose, onSave, onDelete, onGoCheckout }) {
       const isCompleted = apt?.status === 'completed';
       const [customerName, setCustomerName] = useState(apt?.customerName || '');
       const [customerPhone, setCustomerPhone] = useState(apt?.customerPhone || '');
@@ -635,6 +648,8 @@
       const [endTime, setEndTime] = useState(apt?.endTime || '12:00');
       const [notes, setNotes] = useState(apt?.notes || '');
       const [selectedCategory, setSelectedCategory] = useState('全部');
+      const [formError, setFormError] = useState('');
+      const [confirmDelete, setConfirmDelete] = useState(false);
       const [items, setItems] = useState(() => {
         if (Array.isArray(apt?.items) && apt.items.length > 0) return apt.items;
         const firstSrv = services.find((s) => !s.isProduct) || services[0];
@@ -652,21 +667,28 @@
         ? customers.filter((c) => c.name.includes(searchQuery.trim()) || (c.phone || '').includes(searchQuery.trim()))
         : [];
 
-      const serviceCategories = useMemo(() => {
-        const set = new Set();
-        services.forEach((s) => set.add(s.isProduct ? '產品' : (s.category || '未分類')));
-        return ['全部', ...Array.from(set)];
-      }, [services]);
+      const orderedCategories = useMemo(() => {
+        const order = Array.isArray(categories) && categories.length > 0 ? categories : DEFAULT_CATEGORIES;
+        const present = new Set();
+        services.forEach((s) => present.add(s.isProduct ? '產品' : (s.category || '未分類')));
+        const sorted = [];
+        order.forEach((c) => { if (present.has(c)) sorted.push(c); });
+        present.forEach((c) => { if (!sorted.includes(c)) sorted.push(c); });
+        return sorted;
+      }, [categories, services]);
+
+      const serviceCategories = useMemo(() => ['全部', ...orderedCategories], [orderedCategories]);
 
       const groupedServices = useMemo(() => {
         const map = new Map();
+        orderedCategories.forEach((c) => map.set(c, []));
         services.forEach((s) => {
           const cat = s.isProduct ? '產品' : (s.category || '未分類');
           if (!map.has(cat)) map.set(cat, []);
           map.get(cat).push(s);
         });
         return map;
-      }, [services]);
+      }, [services, orderedCategories]);
 
       const selectableEmployees = useMemo(() => {
         const base = [...employees];
@@ -717,6 +739,15 @@
         };
       };
 
+      const handleSaveClick = () => {
+        if (!customerName.trim()) {
+          setFormError('請輸入顧客姓名');
+          return;
+        }
+        setFormError('');
+        onSave(build());
+      };
+
       return h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3' },
         h('div', { className: 'bg-white rounded-3xl w-full max-w-lg max-h-[92vh] overflow-y-auto shadow-2xl border border-[#e6dcd0]' },
           h('div', { className: 'p-4 border-b border-[#f0e8de] flex justify-between items-center sticky top-0 bg-white z-10' },
@@ -733,15 +764,16 @@
                   matchedCustomers.map((c) => h('button', {
                     key: c.id,
                     type: 'button',
-                    onClick: () => { setCustomerName(c.name); setCustomerPhone(c.phone || ''); setSearchQuery(''); },
+                    onClick: () => { setCustomerName(c.name); setCustomerPhone(c.phone || ''); setSearchQuery(''); setFormError(''); },
                     className: 'w-full text-left px-3 py-2 hover:bg-[#faf6f0] flex justify-between',
                   }, h('span', null, c.name), h('span', { className: 'text-[#9c826b]' }, c.phone || '')))
                 )
               ),
               h('div', { className: 'grid grid-cols-2 gap-2' },
-                h('div', null, h('label', { className: 'text-[#6e5540]' }, '顧客姓名'), h('input', { value: customerName, onChange: (e) => setCustomerName(e.target.value), className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' })),
+                h('div', null, h('label', { className: 'text-[#6e5540]' }, '顧客姓名'), h('input', { value: customerName, onChange: (e) => { setCustomerName(e.target.value); if (formError) setFormError(''); }, className: `w-full mt-1 rounded-xl border px-3 py-2 text-sm ${formError ? 'border-red-400 bg-red-50' : 'border-[#e0d5c8]'}` })),
                 h('div', null, h('label', { className: 'text-[#6e5540]' }, '聯絡電話'), h('input', { value: customerPhone, onChange: (e) => setCustomerPhone(e.target.value), className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' }))
               ),
+              formError && h('div', { className: 'text-red-600 text-[11px] font-black' }, formError),
               h('div', { className: 'grid grid-cols-3 gap-2' },
                 h('input', { type: 'date', value: date, onChange: (e) => setDate(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }),
                 h('select', { value: startTime, onChange: (e) => setStartTime(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }, TIME_OPTIONS.map((t) => h('option', { key: t, value: t }, t))),
@@ -807,13 +839,19 @@
               isCompleted
                 ? h('button', { type: 'button', onClick: onClose, className: 'flex-1 py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black text-sm' }, '關閉')
                 : [
-                    apt && h('button', { key: 'go', type: 'button', onClick: () => onGoCheckout(build()), className: 'px-3 py-2.5 rounded-xl bg-emerald-600 text-white font-black' }, '前往結帳'),
-                    apt && h('button', { key: 'del', type: 'button', onClick: () => onDelete(apt.id), className: 'px-3 py-2.5 rounded-xl bg-red-50 text-red-600 font-black' }, '刪除'),
-                    h('button', { key: 'save', type: 'button', onClick: () => customerName.trim() && onSave(build()), className: 'flex-1 py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black text-sm shadow' }, '儲存預約'),
+                    apt && h('button', { key: 'go', type: 'button', onClick: () => { if (!customerName.trim()) { setFormError('請輸入顧客姓名'); return; } onGoCheckout(build()); }, className: 'px-3 py-2.5 rounded-xl bg-emerald-600 text-white font-black' }, '前往結帳'),
+                    apt && h('button', { key: 'del', type: 'button', onClick: () => setConfirmDelete(true), className: 'px-3 py-2.5 rounded-xl bg-red-50 text-red-600 font-black' }, '刪除'),
+                    h('button', { key: 'save', type: 'button', onClick: handleSaveClick, className: 'flex-1 py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black text-sm shadow' }, '儲存預約'),
                   ]
             )
           )
-        )
+        ),
+        confirmDelete && apt && h(ConfirmModal, {
+          title: `確定刪除「${apt.customerName}」的這筆預約？`,
+          desc: `${apt.date} ${apt.startTime} - ${apt.endTime}，刪除後無法復原。`,
+          onCancel: () => setConfirmDelete(false),
+          onConfirm: () => { setConfirmDelete(false); onDelete(apt.id); },
+        })
       );
     }
 
@@ -829,6 +867,7 @@
       const [notes, setNotes] = useState('');
       const [addOpen, setAddOpen] = useState(false);
       const [adjustModal, setAdjustModal] = useState(null);
+      const [pendingDeleteCheckout, setPendingDeleteCheckout] = useState(null);
 
       const cus = customers.find((c) => c.name === customerName);
       const subtotal = items.reduce((s, i) => s + Number(i.price || 0), 0);
@@ -1109,21 +1148,29 @@
               isAdmin && h('button', { type: 'button', onClick: () => setAdjustModal({ checkout: c, designerId: c.items?.[0]?.designerId || employees[0]?.id, amount: 0, reason: '' }), className: 'text-[10px] text-[#3b5998] underline' }, '調整業績/退款'),
               isAdmin && h('button', {
                 type: 'button',
-                onClick: () => {
-                  setCheckouts((p) => p.filter((x) => x.id !== c.id));
-                  if (c.appointmentId) {
-                    setAppointments((p) => p.map((a) => (a.id === c.appointmentId ? { ...a, status: 'scheduled' } : a)));
-                  }
-                  const walletRefund = Number(c.payments?.wallet || 0);
-                  if (walletRefund > 0) {
-                    setCustomers((p) => p.map((cus) => (cus.name === c.customerName ? { ...cus, wallet: Number(cus.wallet || 0) + walletRefund } : cus)));
-                  }
-                },
+                onClick: () => setPendingDeleteCheckout(c),
                 className: 'text-[10px] text-red-500 underline',
               }, '刪除')
             )
           ))
         ),
+        pendingDeleteCheckout && h(ConfirmModal, {
+          title: `確定刪除「${pendingDeleteCheckout.customerName}」的這筆結帳明細（$${pendingDeleteCheckout.total}）？`,
+          desc: '刪除後將自動把原預約改回「待結帳」，若有使用儲值扣款也會自動退回餘額。',
+          onCancel: () => setPendingDeleteCheckout(null),
+          onConfirm: () => {
+            const c = pendingDeleteCheckout;
+            setCheckouts((p) => p.filter((x) => x.id !== c.id));
+            if (c.appointmentId) {
+              setAppointments((p) => p.map((a) => (a.id === c.appointmentId ? { ...a, status: 'scheduled' } : a)));
+            }
+            const walletRefund = Number(c.payments?.wallet || 0);
+            if (walletRefund > 0) {
+              setCustomers((p) => p.map((cus) => (cus.name === c.customerName ? { ...cus, wallet: Number(cus.wallet || 0) + walletRefund } : cus)));
+            }
+            setPendingDeleteCheckout(null);
+          },
+        }),
         adjustModal && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
           h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
             h('div', { className: 'font-black text-sm' }, `調整業績 / 退款 — ${adjustModal.checkout.customerName}`),
@@ -1201,20 +1248,12 @@
             )
           );
         }),
-        pendingDelete && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
-          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
-            h('div', { className: 'font-black text-sm text-center' }, `確定刪除顧客「${pendingDelete.name}」？`),
-            h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, '刪除後不會影響既有預約與結帳歷史紀錄。'),
-            h('div', { className: 'flex gap-2' },
-              h('button', { type: 'button', onClick: () => setPendingDelete(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
-              h('button', {
-                type: 'button',
-                onClick: () => { setCustomers((p) => p.filter((x) => x.id !== pendingDelete.id)); setPendingDelete(null); },
-                className: 'flex-1 py-2 rounded-xl bg-red-600 text-white font-black',
-              }, '確定刪除')
-            )
-          )
-        ),
+        pendingDelete && h(ConfirmModal, {
+          title: `確定刪除顧客「${pendingDelete.name}」？`,
+          desc: '刪除後不會影響既有預約與結帳歷史紀錄。',
+          onCancel: () => setPendingDelete(null),
+          onConfirm: () => { setCustomers((p) => p.filter((x) => x.id !== pendingDelete.id)); setPendingDelete(null); },
+        }),
         editing && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
           h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3' },
             h('div', { className: 'font-black text-sm' }, '編輯顧客資料'),
@@ -1320,23 +1359,15 @@
             topupPlans.map((tp) => h('button', { key: tp.id, type: 'button', onClick: () => setPending({ customer: c, plan: tp }), className: 'px-3 py-1.5 rounded-xl bg-[#faf6f0] border hover:bg-[#f0e8de]' }, `儲 $${tp.amount} 送 $${tp.bonus}`))
           )
         )),
-        pendingDeletePlan && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
-          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
-            h('div', { className: 'font-black text-sm text-center' }, `確定刪除儲值方案「儲 $${pendingDeletePlan.amount} 送 $${pendingDeletePlan.bonus}」？`),
-            h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, '刪除後不會影響顧客既有的儲值餘額。'),
-            h('div', { className: 'flex gap-2' },
-              h('button', { type: 'button', onClick: () => setPendingDeletePlan(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
-              h('button', {
-                type: 'button',
-                onClick: () => {
-                  setTopupPlans((p) => p.filter((x) => x.id !== pendingDeletePlan.id));
-                  setPendingDeletePlan(null);
-                },
-                className: 'flex-1 py-2 rounded-xl bg-red-600 text-white font-black',
-              }, '確定刪除')
-            )
-          )
-        ),
+        pendingDeletePlan && h(ConfirmModal, {
+          title: `確定刪除儲值方案「儲 $${pendingDeletePlan.amount} 送 $${pendingDeletePlan.bonus}」？`,
+          desc: '刪除後不會影響顧客既有的儲值餘額。',
+          onCancel: () => setPendingDeletePlan(null),
+          onConfirm: () => {
+            setTopupPlans((p) => p.filter((x) => x.id !== pendingDeletePlan.id));
+            setPendingDeletePlan(null);
+          },
+        }),
         pending && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
           h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3' },
             h('div', { className: 'font-black text-sm text-center' }, `確認為 ${pending.customer.name} 儲值 $${pending.plan.amount}（送 $${pending.plan.bonus}）？`),
@@ -1359,6 +1390,7 @@
       const [category, setCategory] = useState('耗材');
       const [amount, setAmount] = useState('');
       const [notes, setNotes] = useState('');
+      const [pendingDelete, setPendingDelete] = useState(null);
       const list = ledger.filter((l) => (l.date || '').startsWith(month));
       const income = list.filter((l) => l.type === 'income').reduce((s, l) => s + Number(l.amount || 0), 0);
       const expense = list.filter((l) => l.type === 'expense').reduce((s, l) => s + Number(l.amount || 0), 0);
@@ -1383,9 +1415,15 @@
           h('div', null, `${l.date} · ${l.category} ${l.notes ? `(${l.notes})` : ''}`),
           h('div', { className: 'flex gap-3' },
             h('span', { className: l.type === 'income' ? 'text-emerald-700 font-black' : 'text-red-600 font-black' }, `${l.type === 'income' ? '+' : '-'}$${l.amount}`),
-            h('button', { type: 'button', onClick: () => setLedger((p) => p.filter((x) => x.id !== l.id)), className: 'text-red-500' }, '刪除')
+            h('button', { type: 'button', onClick: () => setPendingDelete(l), className: 'text-red-500' }, '刪除')
           )
-        ))
+        )),
+        pendingDelete && h(ConfirmModal, {
+          title: `確定刪除這筆日記帳紀錄？`,
+          desc: `${pendingDelete.date} · ${pendingDelete.category} ${pendingDelete.type === 'income' ? '+' : '-'}$${pendingDelete.amount}`,
+          onCancel: () => setPendingDelete(null),
+          onConfirm: () => { setLedger((p) => p.filter((x) => x.id !== pendingDelete.id)); setPendingDelete(null); },
+        })
       );
     }
 
@@ -1411,6 +1449,7 @@
     function PayrollView({ employees, checkouts, promo, storeBonus, personalBonus }) {
       const [month, setMonth] = useState(currentMonthStr());
       const [queryDate, setQueryDate] = useState(todayStr());
+      const payrollEmployees = useMemo(() => employees.filter((e) => e.includeInPayroll !== false), [employees]);
       const mc = useMemo(() => checkouts.filter((c) => (c.date || '').startsWith(month)), [checkouts, month]);
       const dc = useMemo(() => checkouts.filter((c) => c.date === queryDate), [checkouts, queryDate]);
       return h('div', { className: 'space-y-4' },
@@ -1420,7 +1459,7 @@
             h('input', { type: 'date', value: queryDate, onChange: (e) => setQueryDate(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 text-xs font-bold' })
           ),
           h('div', { className: 'grid md:grid-cols-3 gap-2.5' },
-            employees.map((e) => {
+            payrollEmployees.map((e) => {
               const ds = calcEmpDailySummary(e, dc);
               return h('div', { key: `d_${e.id}`, className: 'p-3 rounded-xl bg-[#fcfaf7] border border-[#e6dcd0] space-y-1' },
                 h('div', { className: 'font-black text-sm' }, e.name),
@@ -1437,7 +1476,7 @@
           h('input', { type: 'month', value: month, onChange: (e) => setMonth(e.target.value), className: 'rounded-xl border px-3 py-1.5 text-xs font-bold' })
         ),
         h('div', { className: 'grid md:grid-cols-3 gap-3' },
-          employees.map((e) => renderStatsBlock(e, calcEmpStats(e, mc, promo, storeBonus, personalBonus)))
+          payrollEmployees.map((e) => renderStatsBlock(e, calcEmpStats(e, mc, promo, storeBonus, personalBonus)))
         )
       );
     }
@@ -1519,11 +1558,14 @@
       const [newName, setNewName] = useState('');
       const [tierThreshold, setTierThreshold] = useState('');
       const [tierBonus, setTierBonus] = useState('');
+      const [pendingDeleteEmp, setPendingDeleteEmp] = useState(null);
+      const [pendingDeleteSpecial, setPendingDeleteSpecial] = useState(null);
+      const [pendingDeleteTier, setPendingDeleteTier] = useState(null);
 
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex gap-2' },
           h('input', { value: newName, onChange: (e) => setNewName(e.target.value), placeholder: '新增人員姓名', className: 'flex-1 rounded-xl border px-3 py-2' }),
-          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: `emp_${Date.now()}`, name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
+          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: `emp_${Date.now()}`, name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
         ),
         h('div', { className: 'space-y-2.5' },
           employees.map((e) => h('div', { key: e.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2.5' },
@@ -1544,13 +1586,17 @@
                 h('input', { type: 'checkbox', checked: e.showInCalendar !== false, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, showInCalendar: ev.target.checked } : x))) }),
                 '出現在預約表'
               ),
-              employees.length > 1 && h('button', { type: 'button', onClick: () => setEmployees((p) => p.filter((x) => x.id !== e.id)), className: 'ml-auto text-red-500' }, '刪除')
+              h('label', { className: 'flex items-center gap-1 ml-1 cursor-pointer' },
+                h('input', { type: 'checkbox', checked: e.includeInPayroll !== false, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, includeInPayroll: ev.target.checked } : x))) }),
+                '計入業績薪酬'
+              ),
+              employees.length > 1 && h('button', { type: 'button', onClick: () => setPendingDeleteEmp(e), className: 'ml-auto text-red-500' }, '刪除')
             ),
             h('div', { className: 'pt-2 border-t border-[#f0e8de] flex flex-wrap items-center gap-2' },
               h('span', { className: 'text-[#9c826b]' }, '特殊項目抽成：'),
               (e.specialRates || []).map((sr, idx) => h('span', { key: idx, className: 'inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#faf6f0] border' },
                 `${sr.keyword} ${sr.rate}%`,
-                h('button', { type: 'button', onClick: () => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, specialRates: x.specialRates.filter((_, i) => i !== idx) } : x))), className: 'text-red-500' }, '×')
+                h('button', { type: 'button', onClick: () => setPendingDeleteSpecial({ emp: e, idx, sr }), className: 'text-red-500' }, '×')
               )),
               h('button', {
                 type: 'button',
@@ -1588,7 +1634,7 @@
           h('div', { className: 'flex flex-wrap gap-2 items-center' },
             (personalBonus.tiers || []).map((t, i) => h('span', { key: i, className: 'inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#faf6f0] border' },
               `滿 $${t.threshold} → $${t.bonus}`,
-              h('button', { type: 'button', onClick: () => setPersonalBonus({ ...personalBonus, tiers: personalBonus.tiers.filter((_, idx) => idx !== i) }), className: 'text-red-500' }, '×')
+              h('button', { type: 'button', onClick: () => setPendingDeleteTier({ idx: i, t }), className: 'text-red-500' }, '×')
             )),
             h('input', { type: 'number', value: tierThreshold, onChange: (e) => setTierThreshold(e.target.value), placeholder: '門檻', className: 'w-24 rounded-lg border px-2 py-1' }),
             h('input', { type: 'number', value: tierBonus, onChange: (e) => setTierBonus(e.target.value), placeholder: '獎金', className: 'w-20 rounded-lg border px-2 py-1' }),
@@ -1600,7 +1646,30 @@
             h('span', null, '加發 $'),
             h('input', { type: 'number', value: personalBonus.extraBonus, onChange: (e) => setPersonalBonus({ ...personalBonus, extraBonus: Number(e.target.value) }), className: 'w-20 rounded-lg border px-2 py-1' })
           )
-        )
+        ),
+        pendingDeleteEmp && h(ConfirmModal, {
+          title: `確定刪除員工「${pendingDeleteEmp.name}」？`,
+          desc: '刪除後不會影響過去已結帳的歷史紀錄。',
+          onCancel: () => setPendingDeleteEmp(null),
+          onConfirm: () => { setEmployees((p) => p.filter((x) => x.id !== pendingDeleteEmp.id)); setPendingDeleteEmp(null); },
+        }),
+        pendingDeleteSpecial && h(ConfirmModal, {
+          title: `確定刪除「${pendingDeleteSpecial.emp.name}」的特殊抽成「${pendingDeleteSpecial.sr.keyword} ${pendingDeleteSpecial.sr.rate}%」？`,
+          onCancel: () => setPendingDeleteSpecial(null),
+          onConfirm: () => {
+            const { emp, idx } = pendingDeleteSpecial;
+            setEmployees((p) => p.map((x) => (x.id === emp.id ? { ...x, specialRates: x.specialRates.filter((_, i) => i !== idx) } : x)));
+            setPendingDeleteSpecial(null);
+          },
+        }),
+        pendingDeleteTier && h(ConfirmModal, {
+          title: `確定刪除個人業績滿額級距「滿 $${pendingDeleteTier.t.threshold} → $${pendingDeleteTier.t.bonus}」？`,
+          onCancel: () => setPendingDeleteTier(null),
+          onConfirm: () => {
+            setPersonalBonus({ ...personalBonus, tiers: personalBonus.tiers.filter((_, idx) => idx !== pendingDeleteTier.idx) });
+            setPendingDeleteTier(null);
+          },
+        })
       );
     }
 
@@ -1612,8 +1681,12 @@
       const [newTpAmt, setNewTpAmt] = useState('');
       const [newTpBonus, setNewTpBonus] = useState('');
       const [pendingDeleteService, setPendingDeleteService] = useState(null);
+      const [pendingDeleteCategory, setPendingDeleteCategory] = useState(null);
       const [pendingDeletePlan, setPendingDeletePlan] = useState(null);
       const [expandedCats, setExpandedCats] = useState({});
+      const [draggingCat, setDraggingCat] = useState(null);
+      const [dragOverCat, setDragOverCat] = useState(null);
+
       const allCats = useMemo(() => {
         const set = new Set([...(categories || DEFAULT_CATEGORIES), ...services.map((s) => s.category).filter(Boolean)]);
         if (!set.has('產品')) set.add('產品');
@@ -1639,6 +1712,55 @@
         setCategory(trimmed);
         setExpandedCats((prev) => ({ ...prev, [trimmed]: true }));
         setNewCategory('');
+      };
+
+      const moveCategory = (cat, dir) => {
+        const next = [...allCats];
+        const idx = next.indexOf(cat);
+        const target = idx + dir;
+        if (idx === -1 || target < 0 || target >= next.length) return;
+        const tmp = next[idx];
+        next[idx] = next[target];
+        next[target] = tmp;
+        setCategories(next);
+      };
+
+      const reorderCategory = (fromCat, toCat) => {
+        if (!fromCat || !toCat || fromCat === toCat) return;
+        const next = [...allCats];
+        const fromIdx = next.indexOf(fromCat);
+        const toIdx = next.indexOf(toCat);
+        if (fromIdx === -1 || toIdx === -1) return;
+        next.splice(fromIdx, 1);
+        next.splice(toIdx, 0, fromCat);
+        setCategories(next);
+      };
+
+      const handleTouchStart = (cat) => {
+        setDraggingCat(cat);
+        setDragOverCat(cat);
+      };
+
+      const handleTouchMove = (e) => {
+        if (!draggingCat) return;
+        const touch = e.touches && e.touches[0];
+        if (!touch) return;
+        const el = document.elementFromPoint(touch.clientX, touch.clientY);
+        const chip = el && el.closest ? el.closest('[data-cat-chip]') : null;
+        if (chip) {
+          const targetCat = chip.getAttribute('data-cat-chip');
+          if (targetCat && targetCat !== dragOverCat) {
+            setDragOverCat(targetCat);
+          }
+        }
+      };
+
+      const handleTouchEnd = () => {
+        if (draggingCat && dragOverCat && draggingCat !== dragOverCat) {
+          reorderCategory(draggingCat, dragOverCat);
+        }
+        setDraggingCat(null);
+        setDragOverCat(null);
       };
 
       const removeCategory = (cat) => {
@@ -1677,11 +1799,43 @@
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
           h('div', { className: 'font-black text-sm' }, '服務項目與產品管理'),
           h('div', { className: 'p-3 rounded-xl bg-[#fcfaf7] border border-[#e6dcd0] space-y-2' },
-            h('div', { className: 'text-[#6e5540]' }, '自訂分類（新增後可於下方項目選擇）'),
+            h('div', { className: 'text-[#6e5540]' }, '自訂分類（手機可按住 ⋮⋮ 拖曳排序，或用 ◀ ▶ 微調）'),
             h('div', { className: 'flex flex-wrap gap-1.5 items-center' },
-              allCats.map((cat) => h('span', { key: cat, className: 'inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#e0d5c8]' },
-                cat,
-                cat !== '產品' && allCats.length > 1 && h('button', { type: 'button', onClick: () => removeCategory(cat), className: 'text-red-500 ml-0.5' }, '×')
+              allCats.map((cat, idx) => h('span', {
+                key: cat,
+                'data-cat-chip': cat,
+                draggable: true,
+                onDragStart: () => setDraggingCat(cat),
+                onDragOver: (e) => { e.preventDefault(); setDragOverCat(cat); },
+                onDrop: () => { reorderCategory(draggingCat, cat); setDraggingCat(null); setDragOverCat(null); },
+                onDragEnd: () => { setDraggingCat(null); setDragOverCat(null); },
+                onTouchMove: handleTouchMove,
+                onTouchEnd: handleTouchEnd,
+                onTouchCancel: handleTouchEnd,
+                className: `inline-flex items-center gap-1 px-2 py-1 rounded-lg border select-none transition ${draggingCat === cat ? 'opacity-50 bg-[#f0e8de] border-[#8c6b4f]' : dragOverCat === cat ? 'bg-[#faf6f0] border-[#8c6b4f] border-dashed scale-105' : 'bg-white border-[#e0d5c8]'}`,
+              },
+                h('span', {
+                  onTouchStart: () => handleTouchStart(cat),
+                  className: 'text-[#b5a392] cursor-grab active:cursor-grabbing px-1 py-0.5',
+                  style: { touchAction: 'none' },
+                  title: '按住拖曳調整順序',
+                }, '⋮⋮'),
+                h('button', {
+                  type: 'button',
+                  disabled: idx === 0,
+                  onClick: () => moveCategory(cat, -1),
+                  className: `px-1 text-[10px] text-[#8c6b4f] ${idx === 0 ? 'opacity-25' : ''}`,
+                  title: '往前移',
+                }, '◀'),
+                h('span', { className: 'px-0.5' }, cat),
+                h('button', {
+                  type: 'button',
+                  disabled: idx === allCats.length - 1,
+                  onClick: () => moveCategory(cat, 1),
+                  className: `px-1 text-[10px] text-[#8c6b4f] ${idx === allCats.length - 1 ? 'opacity-25' : ''}`,
+                  title: '往後移',
+                }, '▶'),
+                cat !== '產品' && allCats.length > 1 && h('button', { type: 'button', onClick: () => setPendingDeleteCategory(cat), className: 'text-red-500 ml-0.5' }, '×')
               ))
             ),
             h('div', { className: 'flex gap-2' },
@@ -1759,23 +1913,21 @@
             })
           )
         ),
-        pendingDeleteService && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
-          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
-            h('div', { className: 'font-black text-sm text-center' }, `確定刪除項目「${pendingDeleteService.name}」？`),
-            h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, '刪除後不會影響既有預約與結帳歷史紀錄。'),
-            h('div', { className: 'flex gap-2' },
-              h('button', { type: 'button', onClick: () => setPendingDeleteService(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
-              h('button', {
-                type: 'button',
-                onClick: () => {
-                  setServices((p) => p.filter((x) => x.id !== pendingDeleteService.id));
-                  setPendingDeleteService(null);
-                },
-                className: 'flex-1 py-2 rounded-xl bg-red-600 text-white font-black',
-              }, '確定刪除')
-            )
-          )
-        ),
+        pendingDeleteCategory && h(ConfirmModal, {
+          title: `確定刪除分類「${pendingDeleteCategory}」？`,
+          desc: '若此分類底下仍有細項，系統仍會保留這些項目。',
+          onCancel: () => setPendingDeleteCategory(null),
+          onConfirm: () => { removeCategory(pendingDeleteCategory); setPendingDeleteCategory(null); },
+        }),
+        pendingDeleteService && h(ConfirmModal, {
+          title: `確定刪除項目「${pendingDeleteService.name}」？`,
+          desc: '刪除後不會影響既有預約與結帳歷史紀錄。',
+          onCancel: () => setPendingDeleteService(null),
+          onConfirm: () => {
+            setServices((p) => p.filter((x) => x.id !== pendingDeleteService.id));
+            setPendingDeleteService(null);
+          },
+        }),
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
           h('div', { className: 'font-black text-sm' }, '儲值方案管理'),
           h('div', { className: 'flex flex-wrap gap-2' },
@@ -1799,23 +1951,15 @@
             ))
           )
         ),
-        pendingDeletePlan && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
-          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 border' },
-            h('div', { className: 'font-black text-sm text-center' }, `確定刪除儲值方案「儲 $${pendingDeletePlan.amount} 送 $${pendingDeletePlan.bonus}」？`),
-            h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, '刪除後不會影響顧客既有的儲值餘額。'),
-            h('div', { className: 'flex gap-2' },
-              h('button', { type: 'button', onClick: () => setPendingDeletePlan(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
-              h('button', {
-                type: 'button',
-                onClick: () => {
-                  setTopupPlans((p) => p.filter((x) => x.id !== pendingDeletePlan.id));
-                  setPendingDeletePlan(null);
-                },
-                className: 'flex-1 py-2 rounded-xl bg-red-600 text-white font-black',
-              }, '確定刪除')
-            )
-          )
-        )
+        pendingDeletePlan && h(ConfirmModal, {
+          title: `確定刪除儲值方案「儲 $${pendingDeletePlan.amount} 送 $${pendingDeletePlan.bonus}」？`,
+          desc: '刪除後不會影響顧客既有的儲值餘額。',
+          onCancel: () => setPendingDeletePlan(null),
+          onConfirm: () => {
+            setTopupPlans((p) => p.filter((x) => x.id !== pendingDeletePlan.id));
+            setPendingDeletePlan(null);
+          },
+        })
       );
     }
 
@@ -2013,6 +2157,7 @@
           employees: visibleEmployees,
           allEmployees: employees,
           services,
+          categories,
           customers,
           setCustomers,
           onClose: () => { setAptModalOpen(false); setEditingApt(null); },
