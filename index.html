@@ -147,6 +147,41 @@
       if (!Number.isFinite(n)) return min;
       return Math.min(max, Math.max(min, n));
     };
+    // Firestore 不接受 undefined / NaN / Infinity / 巢狀陣列 / 保留鍵名，
+    // 任一欄位不合格整包寫入都會 invalid-argument。寫入前深度清理：
+    // undefined 欄位移除、非有限數字轉 0、陣列內的陣列包成物件、非法鍵名正規化。
+    function cleanForFirestore(value) {
+      if (value === undefined || typeof value === 'function' || typeof value === 'symbol') return undefined;
+      if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+      if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+      if (value instanceof Date) return value.toISOString();
+      if (Array.isArray(value)) {
+        return value.map((entry) => {
+          const cleaned = cleanForFirestore(entry);
+          if (cleaned === undefined) return null;
+          // Firestore 禁止陣列直接巢狀陣列，包一層物件保留資料。
+          if (Array.isArray(cleaned)) return { _nested: cleaned };
+          return cleaned;
+        });
+      }
+      if (typeof value === 'object') {
+        const out = {};
+        Object.keys(value).forEach((key) => {
+          if (/^__.*__$/.test(key)) return; // Firestore 保留鍵名
+          const safeKey = key.replace(/[.\/*\[\]]/g, '_') || '_';
+          const cleaned = cleanForFirestore(value[key]);
+          if (cleaned !== undefined) out[safeKey] = cleaned;
+        });
+        return out;
+      }
+      return String(value);
+    }
+    // 移除物件中值為 undefined 的欄位（sanitize 用，避免產生 Firestore 不接受的欄位）。
+    function stripUndefined(obj) {
+      const out = {};
+      Object.keys(obj).forEach((k) => { if (obj[k] !== undefined) out[k] = obj[k]; });
+      return out;
+    }
     // 顧客備註清理：只移除舊系統帶入的「累計消費 $金額」片段，其餘備註文字原樣保留。
     const SPENT_NOTE_SEGMENT_RE = /^\s*累[計積]消費\s*[:：]?\s*\$?\s*[\d,]+(?:\.\d+)?\s*元?\s*$/;
     function cleanCustomerNotes(notes) {
@@ -176,24 +211,29 @@
     };
     function sanitizeItems(items) {
       if (!Array.isArray(items)) return [];
-      return items.filter(isPlainObject).map((it) => ({
-        ...it,
-        id: strField(it.id),
-        serviceName: strField(it.serviceName),
-        designerId: strField(it.designerId),
-        price: numField(it.price),
-        qty: Math.max(1, Math.min(99, Math.floor(numField(it.qty, 1)) || 1)),
-        unitPrice: it.unitPrice === undefined || it.unitPrice === null ? it.unitPrice : numField(it.unitPrice),
-        isDesignated: Boolean(it.isDesignated),
-        isProduct: Boolean(it.isProduct),
-        splits: Array.isArray(it.splits)
-          ? it.splits.filter(isPlainObject).map((sp) => ({ ...sp, designerId: strField(sp.designerId), amount: numField(sp.amount), isDesignated: Boolean(sp.isDesignated) }))
-          : it.splits,
-      }));
+      return items.filter(isPlainObject).map((it) => {
+        const out = {
+          ...stripUndefined(it),
+          id: strField(it.id),
+          serviceName: strField(it.serviceName),
+          designerId: strField(it.designerId),
+          price: numField(it.price),
+          qty: Math.max(1, Math.min(99, Math.floor(numField(it.qty, 1)) || 1)),
+          isDesignated: Boolean(it.isDesignated),
+          isProduct: Boolean(it.isProduct),
+          splits: Array.isArray(it.splits)
+            ? it.splits.filter(isPlainObject).map((sp) => ({ ...stripUndefined(sp), designerId: strField(sp.designerId), amount: numField(sp.amount), isDesignated: Boolean(sp.isDesignated) }))
+            : [],
+        };
+        // 舊項目沒有 unitPrice 時絕不能寫 undefined（Firestore 會整包 invalid-argument），直接省略欄位。
+        if (it.unitPrice === undefined || it.unitPrice === null) delete out.unitPrice;
+        else out.unitPrice = numField(it.unitPrice);
+        return out;
+      });
     }
     function sanitizeRecord(field, rec) {
       if (!isPlainObject(rec)) return null;
-      const r = { ...rec };
+      const r = stripUndefined(rec);
       if (r.id !== undefined && r.id !== null) r.id = String(r.id);
       if (field === 'employees') {
         r.name = strField(r.name); r.role = r.role === 'admin' ? 'admin' : 'designer';
@@ -257,7 +297,7 @@
           out[k] = normalizeDeletedIds(v);
         } else if (k === 'promo' || k === 'storeBonus' || k === 'personalBonus' || k === 'lineTemplates') {
           if (!isPlainObject(v)) return;
-          const o = { ...v };
+          const o = stripUndefined(v);
           if (k === 'promo') { o.enabled = Boolean(o.enabled); o.name = strField(o.name); o.startDate = strField(o.startDate); o.endDate = strField(o.endDate); o.rate = clampNum(o.rate, 0, 100); }
           if (k === 'storeBonus') { o.enabled = Boolean(o.enabled); o.threshold = Math.max(0, numField(o.threshold)); o.bonusRate = clampNum(o.bonusRate, 0, 100); }
           if (k === 'personalBonus') {
@@ -2997,11 +3037,11 @@
                 const snap = await tx.get(CLOUD_DOC_REF);
                 const cloud = snap.exists() ? (sanitizeData(snap.data()) || {}) : {};
                 const merged = mergePayloads(toSave, cloud, { preferLocal: true, preferLocalSettings: true, base });
-                tx.set(CLOUD_DOC_REF, { ...merged, _meta: { schemaVersion: 3, updatedAt: new Date().toISOString() } }, { merge: true });
+                tx.set(CLOUD_DOC_REF, cleanForFirestore({ ...merged, _meta: { schemaVersion: 3, updatedAt: new Date().toISOString() } }), { merge: true });
                 return merged;
               });
             }
-            await setDoc(CLOUD_DOC_REF, { ...toSave, _meta: { schemaVersion: 3, updatedAt: new Date().toISOString() } }, { merge: true });
+            await setDoc(CLOUD_DOC_REF, cleanForFirestore({ ...toSave, _meta: { schemaVersion: 3, updatedAt: new Date().toISOString() } }), { merge: true });
             return toSave;
           };
           writeMerged()
