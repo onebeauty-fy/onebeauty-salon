@@ -385,6 +385,76 @@
       );
     }
 
+
+    // 雙設計師拆帳：套餐（手+足）可由兩位設計師操作，金額自己填。
+    // item.splits = [{ designerId, amount, isDesignated }, { designerId, amount, isDesignated }]，兩筆合計 = 項目金額；
+    // item.designerId / item.isDesignated 永遠鏡像第一位，舊紀錄（沒有 splits）行為完全不變。
+    function itemSplits(it) {
+      if (Array.isArray(it?.splits) && it.splits.length >= 2) {
+        return it.splits.map((sp) => ({
+          designerId: sp.designerId || '',
+          amount: Number(sp.amount || 0),
+          isDesignated: Boolean(sp.isDesignated),
+        }));
+      }
+      return [{ designerId: it?.designerId || '', amount: Number(it?.price || 0), isDesignated: Boolean(it?.isDesignated) }];
+    }
+    const hasSplit = (it) => Array.isArray(it?.splits) && it.splits.length >= 2;
+    // 預設對半分：第一位拿 floor(price/2)，第二位拿剩下的，合計剛好等於金額。
+    function halfSplitAmounts(price) {
+      const total = Math.max(0, Number(price || 0));
+      const a = Math.floor(total / 2);
+      return [a, total - a];
+    }
+    function validateSplitItem(it) {
+      if (!hasSplit(it)) return '';
+      const sp = it.splits;
+      if (sp.length !== 2) return `「${it.serviceName || '項目'}」拆帳只能有兩位設計師`;
+      if (!sp[0].designerId || !sp[1].designerId) return `「${it.serviceName || '項目'}」兩位設計師都要選擇`;
+      if (sp[0].designerId === sp[1].designerId) return `「${it.serviceName || '項目'}」兩位設計師不能是同一人`;
+      if (sp.some((x) => !Number.isFinite(Number(x.amount)) || Number(x.amount) < 0)) return `「${it.serviceName || '項目'}」拆帳金額不能是負數`;
+      const sum = sp.reduce((acc, x) => acc + Number(x.amount || 0), 0);
+      if (Math.abs(sum - Number(it.price || 0)) > 0.01) return `「${it.serviceName || '項目'}」兩位設計師金額合計（$${sum}）必須等於項目金額（$${Number(it.price || 0)}）`;
+      return '';
+    }
+    // 統一套用項目修改：改金額時依原比例重分（合計保持精確）；改第一位設計師/指定時同步進 splits。
+    function applyItemPatch(it, patch) {
+      const next = { ...it, ...patch };
+      if (Object.prototype.hasOwnProperty.call(patch, 'splits')) {
+        if (Array.isArray(patch.splits) && patch.splits.length >= 2) {
+          next.designerId = patch.splits[0].designerId;
+          next.isDesignated = Boolean(patch.splits[0].isDesignated);
+        } else {
+          delete next.splits;
+        }
+        return next;
+      }
+      if (hasSplit(it)) {
+        let splits = it.splits.map((sp) => ({ ...sp }));
+        if (Object.prototype.hasOwnProperty.call(patch, 'price')) {
+          const newPrice = Math.max(0, Number(patch.price || 0));
+          const oldSum = splits.reduce((acc, x) => acc + Number(x.amount || 0), 0);
+          let a;
+          if (oldSum > 0) a = Math.round(newPrice * (Number(splits[0].amount || 0) / oldSum));
+          else a = halfSplitAmounts(newPrice)[0];
+          a = Math.max(0, Math.min(newPrice, a));
+          splits = [{ ...splits[0], amount: a }, { ...splits[1], amount: newPrice - a }];
+        }
+        if (patch.designerId) splits[0] = { ...splits[0], designerId: patch.designerId };
+        if (Object.prototype.hasOwnProperty.call(patch, 'isDesignated')) splits[0] = { ...splits[0], isDesignated: Boolean(patch.isDesignated) };
+        next.splits = splits;
+      }
+      return next;
+    }
+    // 顯示用：單人回傳姓名；拆帳回傳「A $x、B $y」（含指定標記）。
+    function itemDesignerText(it, nameOf) {
+      if (!hasSplit(it)) {
+        const name = nameOf(it?.designerId);
+        return name ? `${name}${it?.isDesignated ? '·指' : ''}` : '';
+      }
+      return it.splits.map((sp) => `${nameOf(sp.designerId) || '未選'} $${Number(sp.amount || 0)}${sp.isDesignated ? '·指' : ''}`).join('、');
+    }
+
     function calcEmpStats(emp, checkouts, promo, storeBonus, personalBonus) {
       let sales = 0;
       let rawCommission = 0;
@@ -409,9 +479,15 @@
       safeCheckouts.forEach((c) => {
         const inPromo = Boolean(promo?.enabled && promo.startDate && promo.endDate && promo.startDate <= promo.endDate && c.date >= promo.startDate && c.date <= promo.endDate);
         const srvItems = (Array.isArray(c.items) ? c.items : []).filter((i) => !i.isProduct);
-        const mySrvItems = srvItems.filter((i) => i.designerId === emp.id);
+        // 拆帳項目只算自己那一份金額；舊紀錄沒有 splits 時等同整項。
+        const myEntries = [];
+        srvItems.forEach((it) => {
+          itemSplits(it).forEach((sp) => {
+            if (sp.designerId === emp.id) myEntries.push({ serviceName: it.serviceName, price: sp.amount, isDesignated: sp.isDesignated });
+          });
+        });
 
-        mySrvItems.forEach((it) => {
+        myEntries.forEach((it) => {
           const price = Number(it.price || 0);
           sales += price;
           let rate = it.isDesignated ? clampNum(emp.designatedRate, 0, 100) : clampNum(emp.nonDesignatedRate, 0, 100);
@@ -439,9 +515,9 @@
         });
 
         const custDiscAmt = Number(c.customDiscountAmount || 0);
-        if (custDiscAmt > 0 && c.customDiscountBearer === 'designer' && mySrvItems.length > 0) {
+        if (custDiscAmt > 0 && c.customDiscountBearer === 'designer' && myEntries.length > 0) {
           const totalSrvPrice = srvItems.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
-          const mySrvPrice = mySrvItems.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
+          const mySrvPrice = myEntries.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
           const share = totalSrvPrice > 0 ? mySrvPrice / totalSrvPrice : 1;
           designerDiscountDeduct += Math.round(custDiscAmt * share);
         }
@@ -515,9 +591,15 @@
 
       (Array.isArray(dayCheckouts) ? dayCheckouts : []).forEach((c) => {
         const srvItems = (Array.isArray(c.items) ? c.items : []).filter((i) => !i.isProduct);
-        const mySrvItems = srvItems.filter((i) => i.designerId === emp.id);
+        // 拆帳項目只算自己那一份金額；舊紀錄沒有 splits 時等同整項。
+        const myEntries = [];
+        srvItems.forEach((it) => {
+          itemSplits(it).forEach((sp) => {
+            if (sp.designerId === emp.id) myEntries.push({ serviceName: it.serviceName, price: sp.amount, isDesignated: sp.isDesignated });
+          });
+        });
 
-        mySrvItems.forEach((it) => {
+        myEntries.forEach((it) => {
           const price = Number(it.price || 0);
           if (it.isDesignated) {
             designatedCount += 1;
@@ -529,9 +611,9 @@
         });
 
         const custDiscAmt = Number(c.customDiscountAmount || 0);
-        if (custDiscAmt > 0 && c.customDiscountBearer === 'designer' && mySrvItems.length > 0) {
+        if (custDiscAmt > 0 && c.customDiscountBearer === 'designer' && myEntries.length > 0) {
           const totalSrvPrice = srvItems.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
-          const mySrvPrice = mySrvItems.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
+          const mySrvPrice = myEntries.reduce((s, i) => s + Math.max(0, Number(i.price || 0)), 0);
           const share = totalSrvPrice > 0 ? mySrvPrice / totalSrvPrice : 1;
           discountDeduct += Math.round(custDiscAmt * share);
         }
@@ -623,10 +705,13 @@
                 const listItems = Array.isArray(apt.items) && apt.items.length > 0 ? apt.items : [apt];
                 listItems.forEach((it) => {
                   if (it.isProduct) return;
-                  const dId = it.designerId || apt.designerId;
-                  if (!grouped[dId]) grouped[dId] = { services: [], isDesignated: false };
-                  if (it.serviceName) grouped[dId].services.push(it.serviceName);
-                  if (it.isDesignated) grouped[dId].isDesignated = true;
+                  const entries = hasSplit(it) ? it.splits : [{ designerId: it.designerId || apt.designerId, isDesignated: it.isDesignated }];
+                  entries.forEach((sp) => {
+                    const dId = sp.designerId || apt.designerId;
+                    if (!grouped[dId]) grouped[dId] = { services: [], isDesignated: false };
+                    if (it.serviceName && !grouped[dId].services.includes(it.serviceName)) grouped[dId].services.push(it.serviceName);
+                    if (sp.isDesignated) grouped[dId].isDesignated = true;
+                  });
                 });
                 return Object.entries(grouped).map(([dId, info]) => {
                   const idx = emps.findIndex((e) => e.id === dId);
@@ -757,10 +842,11 @@
                         new Map(
                           a.items
                             .filter((it) => !it.isProduct)
-                            .map((it) => {
-                              const emp = emps.find((e) => e.id === (it.designerId || a.designerId));
-                              return [it.designerId || a.designerId, `${emp?.name || ''}${it.isDesignated ? '·指' : ''}`];
-                            })
+                            .flatMap((it) => itemSplits(it).map((sp) => {
+                              const dId = sp.designerId || a.designerId;
+                              const emp = emps.find((e) => e.id === dId);
+                              return [dId, `${emp?.name || ''}${sp.isDesignated ? '·指' : ''}`];
+                            }))
                         ).values()
                       ).filter(Boolean).join('、')
                     : (() => {
@@ -837,7 +923,7 @@
                     cus && h('span', { className: 'px-2 py-0.5 rounded-full bg-[#faf6f0] border border-[#e6dcd0] text-[#8c6b4f] text-[10px] font-black' }, `儲值 $${cus.wallet || 0}`),
                     isCompleted && h('span', { className: 'px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-black' }, '✓ 已結帳')
                   ),
-                  h('div', { className: 'text-[#6e5540]' }, `${a.serviceName}（${emp?.name || '未指定'}${a.isDesignated ? '·指' : ''}）`)
+                  h('div', { className: 'text-[#6e5540]' }, `${a.serviceName}（${(Array.isArray(a.items) && a.items.length > 0 ? a.items.filter((it) => !it.isProduct).map((it) => itemDesignerText(it, (id) => (emps.find((e) => e.id === id) || {}).name)).filter(Boolean).join('、') : '') || `${emp?.name || '未指定'}${a.isDesignated ? '·指' : ''}`}）`)
                 ),
                 h('div', { className: 'flex flex-wrap gap-2' },
                   h('button', { type: 'button', onClick: () => handleCopyRemind(a), className: `px-3 py-1.5 rounded-xl font-black border ${copiedId === a.id ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-[#fff8e7] text-[#8c6b4f] border-[#e6dcd0]'}` }, copiedId === a.id ? '已複製提醒' : '複製預約提醒'),
@@ -862,12 +948,65 @@
                 ? h('div', { className: 'py-8 text-center text-[#9c826b]' }, '目前尚無過往結帳消費紀錄')
                 : records.map((r) => h('div', { key: r.id, className: 'p-3 rounded-xl border border-[#e6dcd0] bg-[#fcfaf7] space-y-1' },
                     h('div', { className: 'flex justify-between font-black text-sm' }, h('span', null, r.date), h('span', { className: 'text-[#8c6b4f]' }, `$${r.total}`)),
-                    (r.items || []).map((it, idx) => h('div', { key: it.id || idx, className: 'flex justify-between' }, h('span', null, it.serviceName), h('span', null, `$${it.price}`)))
+                    (r.items || []).map((it, idx) => h('div', { key: it.id || idx, className: 'flex justify-between' }, h('span', null, `${it.serviceName}${itemDesignerText(it, (id) => (emps.find((e) => e.id === id) || {}).name) ? `（${itemDesignerText(it, (id) => (emps.find((e) => e.id === id) || {}).name)}）` : ''}`), h('span', null, `$${it.price}`)))
                   )),
               h('button', { type: 'button', onClick: () => setViewingCustomerName(null), className: 'w-full py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '關閉')
             )
           );
         })()
+      );
+    }
+
+
+    // 第二位設計師編輯器：預約與結帳共用。金額自己填，改一邊另一邊自動補齊，合計永遠等於項目金額。
+    function SplitEditor({ item, employees, onPatch }) {
+      if (item.isProduct) return null;
+      const emps = Array.isArray(employees) ? employees : [];
+      if (!hasSplit(item)) {
+        const other = emps.find((e) => e.id !== item.designerId);
+        if (!other) return null;
+        return h('button', {
+          type: 'button',
+          onClick: () => {
+            const [a, b] = halfSplitAmounts(item.price);
+            onPatch({ splits: [
+              { designerId: item.designerId, amount: a, isDesignated: Boolean(item.isDesignated) },
+              { designerId: other.id, amount: b, isDesignated: Boolean(item.isDesignated) },
+            ] });
+          },
+          className: 'px-2 py-1 rounded-lg bg-[#e8f0fe] text-[#3b5998] font-black text-[11px]',
+        }, '＋第二位設計師（套餐拆帳）');
+      }
+      const price = Math.max(0, Number(item.price || 0));
+      const [spA, spB] = item.splits;
+      const nameOf = (id) => (emps.find((e) => e.id === id) || {}).name || '設計師A';
+      const setAmount = (which, raw) => {
+        const val = Math.max(0, Math.min(price, Number(raw || 0)));
+        const splits = which === 0
+          ? [{ ...spA, amount: val }, { ...spB, amount: price - val }]
+          : [{ ...spA, amount: price - val }, { ...spB, amount: val }];
+        onPatch({ splits });
+      };
+      const err = validateSplitItem(item);
+      return h('div', { className: 'w-full p-2 rounded-lg bg-[#eef3fd] border border-[#cfddf5] space-y-1.5' },
+        h('div', { className: 'flex flex-wrap items-center gap-2' },
+          h('span', { className: 'text-[#3b5998] font-black' }, '拆帳'),
+          h('span', null, `${nameOf(spA.designerId)} $`),
+          h('input', { type: 'number', value: spA.amount, onChange: (e) => setAmount(0, e.target.value), className: 'w-20 rounded-lg border bg-white px-2 py-1 text-right' }),
+          h('span', null, '＋'),
+          h('select', { value: spB.designerId, onChange: (e) => onPatch({ splits: [spA, { ...spB, designerId: e.target.value }] }), className: 'rounded-lg border bg-white px-2 py-1' },
+            emps.map((e) => h('option', { key: e.id, value: e.id }, e.name))
+          ),
+          h('span', null, '$'),
+          h('input', { type: 'number', value: spB.amount, onChange: (e) => setAmount(1, e.target.value), className: 'w-20 rounded-lg border bg-white px-2 py-1 text-right' }),
+          h('label', { className: 'flex items-center gap-1' },
+            h('input', { type: 'checkbox', checked: Boolean(spB.isDesignated), onChange: (e) => onPatch({ splits: [spA, { ...spB, isDesignated: e.target.checked }] }) }),
+            '第二位指定'
+          ),
+          h('button', { type: 'button', onClick: () => onPatch({ splits: null }), className: 'text-red-500 font-black' }, '移除第二位')
+        ),
+        h('div', { className: err ? 'text-red-600 font-black' : 'text-[#6e5540]' },
+          err || `合計 $${Number(spA.amount || 0) + Number(spB.amount || 0)} ＝ 項目金額 $${price}，兩位各自用自己的抽成率計算業績`)
       );
     }
 
@@ -937,7 +1076,7 @@
 
       const selectableEmployees = useMemo(() => {
         const base = [...employees];
-        const usedIds = new Set(items.map((i) => i.designerId).filter(Boolean));
+        const usedIds = new Set(items.flatMap((i) => itemSplits(i).map((sp) => sp.designerId)).filter(Boolean));
         usedIds.forEach((id) => {
           if (!base.some((e) => e.id === id)) {
             const old = allEmployees.find((e) => e.id === id);
@@ -947,7 +1086,7 @@
         return base;
       }, [employees, allEmployees, items]);
 
-      const updateItem = (idx, patch) => setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
+      const updateItem = (idx, patch) => setItems((prev) => prev.map((it, i) => (i === idx ? applyItemPatch(it, patch) : it)));
       const addItem = () => {
         const firstSrv = services.find((s) => !s.isProduct) || services[0];
         setItems((prev) => [
@@ -996,6 +1135,8 @@
         if (items.length === 0) return '請至少保留一個預約項目';
         if (items.some((i) => !i.serviceName || !i.designerId)) return '每個項目都要選擇服務與設計師';
         if (items.some((i) => !Number.isFinite(Number(i.price)) || Number(i.price) < 0)) return '項目金額不能是負數';
+        const splitErr = items.map((i) => validateSplitItem(i)).find(Boolean);
+        if (splitErr) return splitErr;
         return '';
       };
       const handleSave = () => {
@@ -1090,7 +1231,8 @@
                       '指定'
                     ),
                     h('input', { type: 'number', value: it.price, onChange: (e) => updateItem(idx, { price: Number(e.target.value) }), className: 'w-20 rounded-lg border bg-white px-2 py-1.5 text-right' })
-                  )
+                  ),
+                  h(SplitEditor, { item: it, employees: selectableEmployees, onPatch: (patch) => updateItem(idx, patch) })
                 ))
               ),
               h('input', { value: notes, onChange: (e) => setNotes(e.target.value), placeholder: '備註...', className: 'w-full rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' })
@@ -1215,6 +1357,8 @@
         if (completingRef.current) return;
         if (!customerName.trim() || items.length === 0) { setToastMsg('請確認顧客與結帳項目'); return; }
         if (items.some((i) => !i.designerId || !Number.isFinite(Number(i.price)) || Number(i.price) < 0)) { setToastMsg('項目金額不能是負數，且每項都要選擇設計師'); return; }
+        const splitErr = items.map((i) => validateSplitItem(i)).find(Boolean);
+        if (splitErr) { setToastMsg(splitErr); return; }
         if (Object.values(payments).some((v) => !Number.isFinite(Number(v)) || Number(v) < 0)) { setToastMsg('付款金額不能是負數'); return; }
         if (paySum !== total) {
           setToastMsg(`付款總和（$${paySum}）需等於應付金額（$${total}）`);
@@ -1307,23 +1451,22 @@
               className: 'px-2 py-1 rounded bg-white border text-[11px]',
             }, `${s.name} ($${s.price})`))
           ),
-          items.map((it, idx) => h('div', { key: it.id || idx, className: 'flex flex-wrap gap-2 items-center p-2 rounded-xl bg-[#fcfaf7] border' },
-            h('span', { className: 'flex-1 min-w-[90px]' }, it.serviceName),
-            h('select', { value: it.designerId, onChange: (e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, designerId: e.target.value } : x))), className: 'rounded-lg border px-2 py-1 bg-white' },
-              employees.map((e) => h('option', { key: e.id, value: e.id }, e.name))
-            ),
-            h('label', { className: 'flex items-center gap-1' },
-              h('input', { type: 'checkbox', checked: Boolean(it.isDesignated), onChange: (e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, isDesignated: e.target.checked } : x))) }),
-              '指定'
-            ),
-            h('button', {
-              type: 'button',
-              onClick: () => setItems((p) => [...p.slice(0, idx + 1), { ...it, id: `it_split_${Date.now()}`, serviceName: `${it.serviceName}（拆帳）`, price: 0 }, ...p.slice(idx + 1)]),
-              className: 'px-2 py-1 rounded bg-[#e8f0fe] text-[#3b5998]',
-            }, '拆帳'),
-            h('input', { type: 'number', value: it.price, onChange: (e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, price: Math.max(0, Number(e.target.value || 0)) } : x))), className: 'w-20 rounded-lg border px-2 py-1 text-right bg-white' }),
-            items.length > 1 && h('button', { type: 'button', onClick: () => setItems((p) => p.filter((_, i) => i !== idx)), className: 'text-red-500' }, '×')
-          )),
+          items.map((it, idx) => {
+            const patchItem = (patch) => setItems((p) => p.map((x, i) => (i === idx ? applyItemPatch(x, patch) : x)));
+            return h('div', { key: it.id || idx, className: 'flex flex-wrap gap-2 items-center p-2 rounded-xl bg-[#fcfaf7] border' },
+              h('span', { className: 'flex-1 min-w-[90px]' }, it.serviceName),
+              h('select', { value: it.designerId, onChange: (e) => patchItem({ designerId: e.target.value }), className: 'rounded-lg border px-2 py-1 bg-white' },
+                employees.map((e) => h('option', { key: e.id, value: e.id }, e.name))
+              ),
+              h('label', { className: 'flex items-center gap-1' },
+                h('input', { type: 'checkbox', checked: Boolean(it.isDesignated), onChange: (e) => patchItem({ isDesignated: e.target.checked }) }),
+                '指定'
+              ),
+              h('input', { type: 'number', value: it.price, onChange: (e) => patchItem({ price: Math.max(0, Number(e.target.value || 0)) }), className: 'w-20 rounded-lg border px-2 py-1 text-right bg-white' }),
+              items.length > 1 && h('button', { type: 'button', onClick: () => setItems((p) => p.filter((_, i) => i !== idx)), className: 'text-red-500' }, '×'),
+              h(SplitEditor, { item: it, employees, onPatch: patchItem })
+            );
+          }),
           h('div', { className: 'flex flex-wrap gap-3' },
             h('label', { className: 'flex items-center gap-1.5' },
               h('input', { type: 'checkbox', checked: lineDiscount, onChange: (e) => { const next = e.target.checked; setLineDiscount(next); setPayments((prev) => applyWalletBalance(Math.max(0, subtotal - (next ? 200 : 0) - (googleDiscount ? 100 : 0) - customDisc), prev)); } }),
@@ -1376,6 +1519,7 @@
           dayCheckouts.map((c) => h('div', { key: c.id, className: 'p-3 rounded-xl bg-[#fcfaf7] border flex flex-wrap justify-between items-center gap-2' },
             h('div', { className: 'space-y-1' },
               h('div', null, `${c.customerName} · ${(c.items || []).map((i) => i.serviceName).join('、')}`),
+              (c.items || []).some((i) => hasSplit(i)) && h('div', { className: 'text-[11px] text-[#3b5998]' }, (c.items || []).filter((i) => hasSplit(i)).map((i) => `${i.serviceName}：${itemDesignerText(i, (id) => (employees.find((e) => e.id === id) || {}).name)}`).join('；')),
               (() => {
                 const p = c.payments || {};
                 const parts = [];
@@ -1398,7 +1542,7 @@
         ),
         pendingComplete && h(ConfirmModal, {
           title: `確定完成「${customerName}」的結帳？`,
-          desc: `應付 $${total}，其中儲值扣款 $${Number(payments.wallet || 0)}。完成後預約會標記為已結帳。`,
+          desc: `應付 $${total}，其中儲值扣款 $${Number(payments.wallet || 0)}。${items.some((i) => hasSplit(i)) ? `拆帳：${items.filter((i) => hasSplit(i)).map((i) => `${i.serviceName}（${itemDesignerText(i, (id) => (employees.find((e) => e.id === id) || {}).name)}）`).join('；')}。` : ''}完成後預約會標記為已結帳。`,
           confirmText: '確定結帳',
           confirmClass: 'bg-emerald-600',
           onCancel: () => setPendingComplete(false),
@@ -1529,8 +1673,8 @@
                 : records.map((r) => h('div', { key: r.id, className: 'p-3 rounded-xl border bg-[#fcfaf7] space-y-1' },
                     h('div', { className: 'flex justify-between font-black text-sm' }, h('span', null, r.date), h('span', { className: 'text-[#8c6b4f]' }, `$${r.total}`)),
                     (r.items || []).map((it, idx) => {
-                      const emp = employees.find((e) => e.id === it.designerId);
-                      return h('div', { key: it.id || idx, className: 'flex justify-between' }, h('span', null, `${it.serviceName}${emp ? `（${emp.name}）` : ''}`), h('span', null, `$${it.price}`));
+                      const who = itemDesignerText(it, (id) => (employees.find((e) => e.id === id) || {}).name);
+                      return h('div', { key: it.id || idx, className: 'flex justify-between' }, h('span', null, `${it.serviceName}${who ? `（${who}）` : ''}`), h('span', null, `$${it.price}`));
                     })
                   )),
               h('button', { type: 'button', onClick: () => setHistoryCustomer(null), className: 'w-full py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '關閉')
@@ -1970,7 +2114,9 @@
       sorted.forEach((c) => {
         const items = Array.isArray(c.items) ? c.items : [];
         const itemText = items.map((i) => `${i.serviceName || ''}($${Number(i.price || 0)})`).join('、');
-        const designers = [...new Set(items.map((i) => empName[i.designerId] || '').filter(Boolean))].join('、');
+        const designers = items.map((i) => (hasSplit(i)
+          ? i.splits.map((sp) => `${empName[sp.designerId] || ''}($${Number(sp.amount || 0)})`).join('、')
+          : (empName[i.designerId] || ''))).filter(Boolean).join('、');
         const discount = Number(c.lineDiscountAmount || 0) + Number(c.googleDiscountAmount || 0) + Number(c.customDiscountAmount || 0);
         rows.push([
           c.date || '', c.customerName || '', itemText, designers,
