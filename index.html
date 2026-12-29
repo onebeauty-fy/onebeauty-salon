@@ -127,7 +127,7 @@
 
   <script type="module">
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
-    import { getFirestore, doc, onSnapshot, setDoc } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+    import { getFirestore, doc, onSnapshot, setDoc, runTransaction } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 
     if (!window.React || !window.ReactDOM) {
       document.getElementById('root').innerHTML =
@@ -140,7 +140,7 @@
     const STORAGE_KEY = 'one_beauty_salon_v1';
     const SESSION_USER_KEY = 'one_beauty_salon_user_id_v1';
     const BACKUP_KEY = 'one_beauty_salon_backup_v1';
-    const DATA_FIELDS = ['employees', 'services', 'categories', 'customers', 'topupPlans', 'appointments', 'checkouts', 'daysOff', 'ledger', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates'];
+    const DATA_FIELDS = ['employees', 'services', 'categories', 'customers', 'topupPlans', 'appointments', 'checkouts', 'daysOff', 'ledger', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates', 'deletedIds'];
     const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
     const clampNum = (v, min, max) => {
       const n = Number(v);
@@ -167,16 +167,238 @@
     function customersNeedNoteCleaning(list) {
       return Array.isArray(list) && list.some((c) => c && typeof c.notes === 'string' && cleanCustomerNotes(c.notes) !== c.notes);
     }
+    // 逐紀錄基本驗證：過濾 null/非物件、字串欄位正規化、金額強制有限數字，
+    // 避免異常雲端/匯入資料讓畫面崩潰。未知欄位保留（向前相容）。
+    const strField = (v) => (v === null || v === undefined ? '' : String(v));
+    const numField = (v, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : (fallback || 0);
+    };
+    function sanitizeItems(items) {
+      if (!Array.isArray(items)) return [];
+      return items.filter(isPlainObject).map((it) => ({
+        ...it,
+        id: strField(it.id),
+        serviceName: strField(it.serviceName),
+        designerId: strField(it.designerId),
+        price: numField(it.price),
+        qty: Math.max(1, Math.min(99, Math.floor(numField(it.qty, 1)) || 1)),
+        unitPrice: it.unitPrice === undefined || it.unitPrice === null ? it.unitPrice : numField(it.unitPrice),
+        isDesignated: Boolean(it.isDesignated),
+        isProduct: Boolean(it.isProduct),
+        splits: Array.isArray(it.splits)
+          ? it.splits.filter(isPlainObject).map((sp) => ({ ...sp, designerId: strField(sp.designerId), amount: numField(sp.amount), isDesignated: Boolean(sp.isDesignated) }))
+          : it.splits,
+      }));
+    }
+    function sanitizeRecord(field, rec) {
+      if (!isPlainObject(rec)) return null;
+      const r = { ...rec };
+      if (r.id !== undefined && r.id !== null) r.id = String(r.id);
+      if (field === 'employees') {
+        r.name = strField(r.name); r.role = r.role === 'admin' ? 'admin' : 'designer';
+        r.password = strField(r.password);
+        ['baseSalary', 'commissionThreshold', 'monthlyDaysOff', 'annualLeaveDays'].forEach((k) => { r[k] = Math.max(0, numField(r[k])); });
+        r.designatedRate = clampNum(r.designatedRate, 0, 100);
+        r.nonDesignatedRate = clampNum(r.nonDesignatedRate, 0, 100);
+        r.specialRates = Array.isArray(r.specialRates)
+          ? r.specialRates.filter(isPlainObject).map((sr) => ({ keyword: strField(sr.keyword), rate: clampNum(sr.rate, 0, 100) }))
+          : [];
+      } else if (field === 'services') {
+        r.name = strField(r.name); r.category = strField(r.category) || '未分類';
+        r.price = Math.max(0, numField(r.price)); r.duration = Math.max(0, numField(r.duration, 60));
+        r.isProduct = Boolean(r.isProduct);
+      } else if (field === 'customers') {
+        r.name = strField(r.name); r.phone = strField(r.phone);
+        r.notes = cleanCustomerNotes(strField(r.notes));
+        r.wallet = numField(r.wallet);
+      } else if (field === 'topupPlans') {
+        r.amount = Math.max(0, numField(r.amount)); r.bonus = Math.max(0, numField(r.bonus));
+      } else if (field === 'appointments') {
+        ['date', 'startTime', 'endTime', 'customerName', 'customerPhone', 'designerId', 'serviceName', 'status', 'notes'].forEach((k) => { r[k] = strField(r[k]); });
+        r.price = numField(r.price); r.isDesignated = Boolean(r.isDesignated);
+        r.items = sanitizeItems(r.items);
+      } else if (field === 'checkouts') {
+        ['date', 'customerName', 'notes', 'customDiscountReason'].forEach((k) => { r[k] = strField(r[k]); });
+        ['subtotal', 'total', 'lineDiscountAmount', 'googleDiscountAmount', 'customDiscountAmount', 'originalTotal', 'refundedTotal'].forEach((k) => { if (r[k] !== undefined) r[k] = numField(r[k]); });
+        r.items = sanitizeItems(r.items);
+        const pay = isPlainObject(r.payments) ? r.payments : {};
+        r.payments = { cash: numField(pay.cash), linePay: numField(pay.linePay), transfer: numField(pay.transfer), wallet: numField(pay.wallet) };
+      } else if (field === 'daysOff') {
+        r.date = strField(r.date); r.employeeId = strField(r.employeeId); r.type = strField(r.type) || 'off';
+      } else if (field === 'ledger') {
+        r.date = strField(r.date); r.category = strField(r.category); r.notes = strField(r.notes);
+        r.type = r.type === 'income' ? 'income' : 'expense'; r.amount = numField(r.amount);
+      }
+      return r;
+    }
+    function normalizeDeletedIds(list) {
+      if (!Array.isArray(list)) return [];
+      const seen = new Set();
+      const out = [];
+      list.forEach((entry) => {
+        const id = isPlainObject(entry) ? strField(entry.id) : strField(entry);
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        out.push({ id, deletedAt: isPlainObject(entry) ? strField(entry.deletedAt) : '' });
+      });
+      return out;
+    }
     function sanitizeData(raw) {
       if (!isPlainObject(raw)) return null;
       const src = isPlainObject(raw.data) && raw.app === 'one-beauty-salon' ? raw.data : raw;
       const out = {};
       DATA_FIELDS.forEach((k) => {
         if (!Object.prototype.hasOwnProperty.call(src, k)) return;
-        // 本機載入、雲端同步、備份還原都經過這裡，舊備註裡的累計消費會自動清掉。
-        out[k] = k === 'customers' ? cleanCustomers(src[k]) : src[k];
+        const v = src[k];
+        if (k === 'categories') {
+          out[k] = Array.isArray(v) ? v.map(strField).filter(Boolean) : [];
+        } else if (k === 'deletedIds') {
+          out[k] = normalizeDeletedIds(v);
+        } else if (k === 'promo' || k === 'storeBonus' || k === 'personalBonus' || k === 'lineTemplates') {
+          if (!isPlainObject(v)) return;
+          const o = { ...v };
+          if (k === 'promo') { o.enabled = Boolean(o.enabled); o.name = strField(o.name); o.startDate = strField(o.startDate); o.endDate = strField(o.endDate); o.rate = clampNum(o.rate, 0, 100); }
+          if (k === 'storeBonus') { o.enabled = Boolean(o.enabled); o.threshold = Math.max(0, numField(o.threshold)); o.bonusRate = clampNum(o.bonusRate, 0, 100); }
+          if (k === 'personalBonus') {
+            o.enabled = Boolean(o.enabled);
+            o.tiers = Array.isArray(o.tiers) ? o.tiers.filter(isPlainObject).map((t) => ({ threshold: Math.max(0, numField(t.threshold)), bonus: Math.max(0, numField(t.bonus)) })) : [];
+            o.extraStep = Math.max(0, numField(o.extraStep)); o.extraBonus = Math.max(0, numField(o.extraBonus));
+          }
+          if (k === 'lineTemplates') { o.remind = strField(o.remind); o.balance = strField(o.balance); }
+          out[k] = o;
+        } else {
+          out[k] = Array.isArray(v) ? v.map((rec) => sanitizeRecord(k, rec)).filter(Boolean) : [];
+        }
       });
       return Object.keys(out).length > 0 ? out : null;
+    }
+    // 紀錄 id：UUID 避免多裝置同毫秒碰撞。
+    function newId(prefix) {
+      try {
+        if (window.crypto && typeof window.crypto.randomUUID === 'function') return `${prefix}_${window.crypto.randomUUID()}`;
+      } catch (_) {}
+      return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+    const COLLECTION_FIELDS = ['customers', 'appointments', 'checkouts', 'daysOff', 'ledger'];
+    const SETTING_FIELDS = ['employees', 'services', 'categories', 'topupPlans', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates'];
+    function tombstoneSet(list) {
+      return new Set(normalizeDeletedIds(list).map((x) => x.id));
+    }
+    function mergeDeletedIds(a, b) {
+      return normalizeDeletedIds([...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]);
+    }
+    function recordUpdatedMs(rec) {
+      const t = Date.parse(rec && rec.updatedAt ? rec.updatedAt : '');
+      return Number.isFinite(t) ? t : 0;
+    }
+    // 逐筆 union 合併：墓碑排除；同 id 以 updatedAt 較新者優先，無時間或相同時依 preferLocal。
+    function mergeRecordLists(localList, cloudList, tombstones, preferLocal) {
+      const byId = new Map();
+      const noId = [];
+      const seenNoId = new Set();
+      const put = (rec, isLocal) => {
+        if (!isPlainObject(rec)) return;
+        const id = rec.id ? String(rec.id) : '';
+        if (id && tombstones.has(id)) return;
+        if (!id) {
+          const key = JSON.stringify(rec);
+          if (!seenNoId.has(key)) { seenNoId.add(key); noId.push(rec); }
+          return;
+        }
+        const existing = byId.get(id);
+        if (!existing) { byId.set(id, rec); return; }
+        const existMs = recordUpdatedMs(existing);
+        const recMs = recordUpdatedMs(rec);
+        if (recMs > existMs) byId.set(id, rec);
+        else if (recMs === existMs && isLocal === Boolean(preferLocal)) byId.set(id, rec);
+      };
+      (Array.isArray(cloudList) ? cloudList : []).forEach((r) => put(r, false));
+      (Array.isArray(localList) ? localList : []).forEach((r) => put(r, true));
+      // 保持本機順序優先，雲端獨有紀錄接在後面。
+      const ordered = [];
+      const placed = new Set();
+      (Array.isArray(localList) ? localList : []).forEach((r) => {
+        const id = r && r.id ? String(r.id) : '';
+        if (id && byId.has(id) && !placed.has(id)) { placed.add(id); ordered.push(byId.get(id)); }
+      });
+      byId.forEach((rec, id) => { if (!placed.has(id)) ordered.push(rec); });
+      return [...ordered, ...noId];
+    }
+    // 整包合併（交易寫入與雲端快照共用）：紀錄逐筆 union，設定類依 base 判斷誰改過。
+    function mergePayloads(local, cloud, opts) {
+      const o = opts || {};
+      const localObj = isPlainObject(local) ? local : {};
+      const cloudObj = isPlainObject(cloud) ? cloud : {};
+      const base = isPlainObject(o.base) ? o.base : null;
+      const deletedIds = mergeDeletedIds(localObj.deletedIds, cloudObj.deletedIds);
+      const tombstones = tombstoneSet(deletedIds);
+      const merged = {};
+      DATA_FIELDS.forEach((field) => {
+        if (field === 'deletedIds') { merged[field] = deletedIds; return; }
+        if (COLLECTION_FIELDS.includes(field)) {
+          merged[field] = mergeRecordLists(localObj[field], cloudObj[field], tombstones, o.preferLocal);
+          return;
+        }
+        const localVal = localObj[field];
+        const cloudVal = cloudObj[field];
+        if (cloudVal === undefined) { merged[field] = localVal; return; }
+        if (localVal === undefined) { merged[field] = cloudVal; return; }
+        if (base && JSON.stringify(localVal) === JSON.stringify(base[field])) { merged[field] = cloudVal; return; }
+        merged[field] = o.preferLocalSettings ? localVal : cloudVal;
+      });
+      return merged;
+    }
+    // 折扣上限：實際生效折扣不得超過應付金額。
+    function computeCheckoutTotals(subtotal, lineOn, googleOn, customAmount) {
+      const sub = Math.max(0, Number(subtotal || 0));
+      const lineDiscountAmount = lineOn ? Math.min(200, sub) : 0;
+      const googleDiscountAmount = googleOn ? Math.min(100, Math.max(0, sub - lineDiscountAmount)) : 0;
+      const customDisc = Math.min(Math.max(0, Number(customAmount || 0)), Math.max(0, sub - lineDiscountAmount - googleDiscountAmount));
+      return { lineDiscountAmount, googleDiscountAmount, customDisc, total: Math.max(0, sub - lineDiscountAmount - googleDiscountAmount - customDisc) };
+    }
+    // 調整/退款：累計退款不超過原結帳總額；同步 payments（退款先退儲值）、subtotal 與儲值退回金額。
+    function applyCheckoutAdjustment(chk, amount, designerId, reason) {
+      const amt = Number(amount || 0);
+      if (!isPlainObject(chk) || !Number.isFinite(amt) || amt === 0) return { error: '調整金額不正確' };
+      const originalTotal = Number(chk.originalTotal !== undefined ? chk.originalTotal : chk.total || 0);
+      const refundedTotal = Math.max(0, Number(chk.refundedTotal || 0));
+      if (amt < 0 && refundedTotal + Math.abs(amt) > originalTotal) {
+        return { error: `累計退款不可超過原結帳總額 $${originalTotal}（已退 $${refundedTotal}）` };
+      }
+      const payments = { cash: 0, linePay: 0, transfer: 0, wallet: 0, ...(isPlainObject(chk.payments) ? chk.payments : {}) };
+      let walletRefund = 0;
+      if (amt < 0) {
+        let remain = Math.abs(amt);
+        ['wallet', 'cash', 'linePay', 'transfer'].forEach((k) => {
+          const cut = Math.min(Math.max(0, Number(payments[k] || 0)), remain);
+          payments[k] = Math.max(0, Number(payments[k] || 0)) - cut;
+          if (k === 'wallet') walletRefund = cut;
+          remain -= cut;
+        });
+        if (remain > 0) return { error: '退款金額超過已付款金額' };
+      } else {
+        payments.cash = Number(payments.cash || 0) + amt;
+      }
+      const items = [...(Array.isArray(chk.items) ? chk.items : []), {
+        id: newId('adj'),
+        serviceName: `業績調整/退款${reason ? `(${reason})` : ''}`,
+        price: amt, qty: 1, unitPrice: amt,
+        designerId: designerId || '', isDesignated: true, isProduct: false,
+      }];
+      const subtotal = items.reduce((sum, i) => sum + Number(i.price || 0), 0);
+      const discounts = Number(chk.lineDiscountAmount || 0) + Number(chk.googleDiscountAmount || 0) + Number(chk.customDiscountAmount || 0);
+      const checkout = {
+        ...chk,
+        items,
+        subtotal,
+        total: Math.max(0, subtotal - discounts),
+        payments,
+        originalTotal,
+        refundedTotal: amt < 0 ? refundedTotal + Math.abs(amt) : refundedTotal,
+        updatedAt: new Date().toISOString(),
+      };
+      return { checkout, walletRefund };
     }
     function saveLocalBackup(payload, reason) {
       try {
@@ -417,9 +639,42 @@
       if (Math.abs(sum - Number(it.price || 0)) > 0.01) return `「${it.serviceName || '項目'}」兩位設計師金額合計（$${sum}）必須等於項目金額（$${Number(it.price || 0)}）`;
       return '';
     }
-    // 統一套用項目修改：改金額時依原比例重分（合計保持精確）；改第一位設計師/指定時同步進 splits。
+    // 項目數量：item.qty 預設 1、item.unitPrice 為單價、item.price 永遠是總價（單價×數量）。
+    // 舊紀錄沒有 qty/unitPrice 時以數量 1、單價＝總價處理，完全相容。
+    function itemQty(it) {
+      const q = Math.floor(Number(it?.qty || 1));
+      return Number.isFinite(q) && q >= 1 ? Math.min(q, 99) : 1;
+    }
+    function itemUnitPrice(it) {
+      if (it && it.unitPrice !== undefined && it.unitPrice !== null && Number.isFinite(Number(it.unitPrice))) {
+        return Math.max(0, Number(it.unitPrice));
+      }
+      return Math.max(0, Number(it?.price || 0)) / itemQty(it);
+    }
+    function itemLabel(it) {
+      const name = it?.serviceName || '';
+      return itemQty(it) > 1 ? `${name} ×${itemQty(it)}` : name;
+    }
+    // 統一套用項目修改：改數量/單價/總價時重算總價並依原比例重分拆帳；改第一位設計師/指定時同步進 splits。
     function applyItemPatch(it, patch) {
       const next = { ...it, ...patch };
+      const priceTouched = ['qty', 'unitPrice', 'price'].some((k) => Object.prototype.hasOwnProperty.call(patch, k));
+      if (priceTouched && !Object.prototype.hasOwnProperty.call(patch, 'splits')) {
+        const qty = itemQty(next);
+        next.qty = qty;
+        if (Object.prototype.hasOwnProperty.call(patch, 'price') && !Object.prototype.hasOwnProperty.call(patch, 'qty') && !Object.prototype.hasOwnProperty.call(patch, 'unitPrice')) {
+          // 直接改總價：單價跟著換算，數量不變。
+          next.price = Math.max(0, Number(patch.price || 0));
+          next.unitPrice = qty > 0 ? next.price / qty : next.price;
+        } else {
+          // 改數量或單價：總價＝單價×數量。
+          const unit = Object.prototype.hasOwnProperty.call(patch, 'unitPrice')
+            ? Math.max(0, Number(patch.unitPrice || 0))
+            : itemUnitPrice(it);
+          next.unitPrice = unit;
+          next.price = Math.round(unit * qty);
+        }
+      }
       if (Object.prototype.hasOwnProperty.call(patch, 'splits')) {
         if (Array.isArray(patch.splits) && patch.splits.length >= 2) {
           next.designerId = patch.splits[0].designerId;
@@ -431,8 +686,8 @@
       }
       if (hasSplit(it)) {
         let splits = it.splits.map((sp) => ({ ...sp }));
-        if (Object.prototype.hasOwnProperty.call(patch, 'price')) {
-          const newPrice = Math.max(0, Number(patch.price || 0));
+        if (priceTouched) {
+          const newPrice = Math.max(0, Number(next.price || 0));
           const oldSum = splits.reduce((acc, x) => acc + Number(x.amount || 0), 0);
           let a;
           if (oldSum > 0) a = Math.round(newPrice * (Number(splits[0].amount || 0) / oldSum));
@@ -709,7 +964,7 @@
                   entries.forEach((sp) => {
                     const dId = sp.designerId || apt.designerId;
                     if (!grouped[dId]) grouped[dId] = { services: [], isDesignated: false };
-                    if (it.serviceName && !grouped[dId].services.includes(it.serviceName)) grouped[dId].services.push(it.serviceName);
+                    if (it.serviceName && !grouped[dId].services.includes(itemLabel(it))) grouped[dId].services.push(itemLabel(it));
                     if (sp.isDesignated) grouped[dId].isDesignated = true;
                   });
                 });
@@ -734,7 +989,8 @@
                       isCompleted && h('span', { className: 'text-[9px] px-1 rounded bg-emerald-600 text-white shrink-0' }, '已結帳')
                     ),
                     h('div', { className: 'text-xs font-black truncate text-[#3a281b]' }, apt.customerName),
-                    h('div', { className: 'text-[10px] font-bold truncate text-[#6e5540]' }, `${info.services.join('、')}${info.isDesignated ? ' (指)' : ''}`)
+                    h('div', { className: 'text-[10px] font-bold truncate text-[#6e5540]' }, `${info.services.join('、')}${info.isDesignated ? ' (指)' : ''}`),
+                    apt.notes && h('div', { className: 'text-[9px] font-bold truncate text-[#8c6b4f]', title: apt.notes }, `備註：${apt.notes}`)
                   );
                 });
               })
@@ -788,12 +1044,12 @@
           if (currentUser.role !== 'admin') return;
           setDaysOff((prev) => {
             const exists = prev.find((o) => o.date === dateStr && o.type === 'store_closed');
-            return exists ? prev.filter((o) => o.id !== exists.id) : [...prev, { id: `off_${Date.now()}`, date: dateStr, type: 'store_closed' }];
+            return exists ? prev.filter((o) => o.id !== exists.id) : [...prev, { id: newId('off'), date: dateStr, type: 'store_closed', updatedAt: new Date().toISOString() }];
           });
         } else {
           setDaysOff((prev) => {
             const exists = prev.find((o) => o.date === dateStr && o.employeeId === currentUser.id);
-            return exists ? prev.filter((o) => o.id !== exists.id) : [...prev, { id: `off_${Date.now()}`, date: dateStr, employeeId: currentUser.id, type: markMode }];
+            return exists ? prev.filter((o) => o.id !== exists.id) : [...prev, { id: newId('off'), date: dateStr, employeeId: currentUser.id, type: markMode, updatedAt: new Date().toISOString() }];
           });
         }
       };
@@ -864,7 +1120,8 @@
                       h('span', { className: 'truncate' }, `${a.startTime || ''} ${a.customerName}`),
                       isCompleted && h('span', { className: 'text-[9px] px-1 rounded bg-emerald-600 text-white font-black shrink-0' }, '✓已結')
                     ),
-                    designerText && h('div', { className: 'text-[9px] text-[#6e5540] truncate' }, designerText)
+                    designerText && h('div', { className: 'text-[9px] text-[#6e5540] truncate' }, designerText),
+                    a.notes && h('div', { className: 'text-[9px] text-[#8c6b4f] truncate', title: a.notes }, `備註：${a.notes}`)
                   );
                 })
               );
@@ -958,6 +1215,20 @@
     }
 
 
+    // 數量編輯器：預約與結帳共用。改數量自動重算總價（單價×數量），拆帳依比例跟著調整。
+    function QtyEditor({ item, onPatch }) {
+      const qty = itemQty(item);
+      return h('label', { className: 'flex items-center gap-1', title: '數量' },
+        h('span', { className: 'text-[#6e5540]' }, '數量'),
+        h('input', {
+          type: 'number', min: 1, max: 99, step: 1, value: qty,
+          onChange: (e) => onPatch({ qty: Math.max(1, Math.min(99, Math.floor(Number(e.target.value || 1)) || 1)) }),
+          className: 'w-14 rounded-lg border bg-white px-2 py-1 text-right',
+        }),
+        qty > 1 && h('span', { className: 'text-[10px] text-[#9c826b]' }, `單價 $${Math.round(itemUnitPrice(item))}`)
+      );
+    }
+
     // 第二位設計師編輯器：預約與結帳共用。金額自己填，改一邊另一邊自動補齊，合計永遠等於項目金額。
     function SplitEditor({ item, employees, onPatch }) {
       if (item.isProduct) return null;
@@ -1010,7 +1281,7 @@
       );
     }
 
-    function AppointmentModal({ initialDate, apt, employees, allEmployees, services, categories, customers, setCustomers, lineTemplates, onClose, onSave, onDelete, onGoCheckout }) {
+    function AppointmentModal({ initialDate, apt, employees, allEmployees, services, categories, customers, setCustomers, lineTemplates, appointments, daysOff, onClose, onSave, onDelete, onGoCheckout }) {
       const isCompleted = apt?.status === 'completed';
       const [customerName, setCustomerName] = useState(apt?.customerName || '');
       const [customerPhone, setCustomerPhone] = useState(apt?.customerPhone || '');
@@ -1022,22 +1293,25 @@
       const [selectedCategory, setSelectedCategory] = useState('全部');
       const [formError, setFormError] = useState('');
       const [confirmDelete, setConfirmDelete] = useState(false);
+      const [pendingConflict, setPendingConflict] = useState(null);
       const [copiedRemind, setCopiedRemind] = useState(false);
       const [items, setItems] = useState(() => {
         if (Array.isArray(apt?.items) && apt.items.length > 0) return apt.items;
         const firstSrv = services.find((s) => !s.isProduct) || services[0];
         return [{
-          id: `it_${Date.now()}`,
+          id: newId('it'),
           serviceName: apt?.serviceName || firstSrv?.name || '單色凝膠美甲',
           price: apt?.price ?? firstSrv?.price ?? 1200,
           designerId: apt?.designerId || employees[0]?.id || '',
           isDesignated: apt?.isDesignated ?? true,
           isProduct: Boolean(firstSrv?.isProduct),
+          qty: 1,
+          unitPrice: apt?.price ?? firstSrv?.price ?? 1200,
         }];
       });
 
       const handleCopyRemind = () => {
-        const srvText = items.map((i) => i.serviceName).filter(Boolean).join('、') || '服務項目';
+        const srvText = items.map((i) => itemLabel(i)).filter(Boolean).join('、') || '服務項目';
         const msg = formatRemindMsg(lineTemplates?.remind, {
           name: customerName.trim() || '貴賓',
           date,
@@ -1092,12 +1366,14 @@
         setItems((prev) => [
           ...prev,
           {
-            id: `it_${Date.now()}_${prev.length}`,
+            id: newId('it'),
             serviceName: firstSrv?.name || '',
             price: firstSrv?.price ?? 0,
             designerId: employees[0]?.id || '',
             isDesignated: true,
             isProduct: Boolean(firstSrv?.isProduct),
+            qty: 1,
+            unitPrice: firstSrv?.price ?? 0,
           },
         ]);
       };
@@ -1109,22 +1385,23 @@
         if (name && !exists) {
           setCustomers((p) => {
             if (p.some((c) => (phone && (c.phone || '').trim() === phone) || c.name === name)) return p;
-            return [...p, { id: `cus_${Date.now()}`, name, phone, wallet: 0, notes: '' }];
+            return [...p, { id: newId('cus'), name, phone, wallet: 0, notes: '', updatedAt: new Date().toISOString() }];
           });
         }
         const first = items[0] || {};
         return {
-          id: apt?.id || `apt_${Date.now()}`,
+          id: apt?.id || newId('apt'),
           date, startTime, endTime,
           customerName: name,
           customerPhone: customerPhone.trim(),
           designerId: first.designerId || employees[0]?.id || '',
-          serviceName: items.map((i) => i.serviceName).filter(Boolean).join('、'),
+          serviceName: items.map((i) => itemLabel(i)).filter(Boolean).join('、'),
           price: items.reduce((s, i) => s + Number(i.price || 0), 0),
           isDesignated: Boolean(first.isDesignated),
           status: apt?.status || 'scheduled',
           notes: notes.trim(),
           items,
+          updatedAt: new Date().toISOString(),
         };
       };
 
@@ -1139,12 +1416,38 @@
         if (splitErr) return splitErr;
         return '';
       };
-      const handleSave = () => {
+      const conflictWarnings = () => {
+        const warnings = [];
+        const designerIds = new Set(items.flatMap((i) => itemSplits(i).map((sp) => sp.designerId)).filter(Boolean));
+        const nameOf = (id) => ((allEmployees || employees).find((e) => e.id === id) || {}).name || '設計師';
+        const offs = Array.isArray(daysOff) ? daysOff : [];
+        if (offs.some((o) => o.date === date && o.type === 'store_closed')) warnings.push(`${date} 是全店公休日`);
+        designerIds.forEach((dId) => {
+          const off = offs.find((o) => o.date === date && o.employeeId === dId && o.type !== 'store_closed');
+          if (off) warnings.push(`${nameOf(dId)} ${date} ${off.type === 'annual' ? '特休' : '排休'}`);
+        });
+        (Array.isArray(appointments) ? appointments : []).forEach((other) => {
+          if (!other || other.date !== date || (apt && other.id === apt.id)) return;
+          const otherDesigners = new Set((Array.isArray(other.items) && other.items.length > 0 ? other.items : [other])
+            .flatMap((i) => itemSplits(i).map((sp) => sp.designerId || other.designerId)).filter(Boolean));
+          const shared = [...designerIds].filter((dId) => otherDesigners.has(dId));
+          if (shared.length === 0) return;
+          if (timeToMinutes(startTime) < timeToMinutes(other.endTime) && timeToMinutes(other.startTime) < timeToMinutes(endTime)) {
+            warnings.push(`${shared.map(nameOf).join('、')} ${other.startTime}-${other.endTime} 已有預約（${other.customerName || ''}）`);
+          }
+        });
+        return warnings;
+      };
+      const proceedSave = (action) => {
         const err = validate();
         if (err) { setFormError(err); return; }
         setFormError('');
-        onSave(build());
+        const warnings = conflictWarnings();
+        if (warnings.length > 0) { setPendingConflict({ action, warnings }); return; }
+        if (action === 'checkout') onGoCheckout(build());
+        else onSave(build());
       };
+      const handleSave = () => proceedSave('save');
 
       return h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3' },
         h('div', { className: 'bg-white rounded-3xl w-full max-w-lg max-h-[92vh] overflow-y-auto shadow-2xl border border-[#e6dcd0]' },
@@ -1199,7 +1502,7 @@
                       value: it.serviceName,
                       onChange: (e) => {
                         const srv = services.find((s) => s.name === e.target.value);
-                        updateItem(idx, { serviceName: e.target.value, price: srv?.price ?? it.price, isProduct: Boolean(srv?.isProduct) });
+                        updateItem(idx, { serviceName: e.target.value, unitPrice: srv?.price ?? itemUnitPrice(it), isProduct: Boolean(srv?.isProduct) });
                         if (srv && !srv.isProduct && idx === 0 && srv.duration) setEndTime(minutesToTime(timeToMinutes(startTime) + srv.duration));
                       },
                       className: 'flex-1 rounded-lg border bg-white px-2 py-1.5',
@@ -1230,7 +1533,8 @@
                       h('input', { type: 'checkbox', checked: Boolean(it.isDesignated), onChange: (e) => updateItem(idx, { isDesignated: e.target.checked }) }),
                       '指定'
                     ),
-                    h('input', { type: 'number', value: it.price, onChange: (e) => updateItem(idx, { price: Number(e.target.value) }), className: 'w-20 rounded-lg border bg-white px-2 py-1.5 text-right' })
+                    h(QtyEditor, { item: it, onPatch: (patch) => updateItem(idx, patch) }),
+                    h('input', { type: 'number', value: it.price, title: '總價（單價×數量，可直接改）', onChange: (e) => updateItem(idx, { price: Number(e.target.value) }), className: 'w-20 rounded-lg border bg-white px-2 py-1.5 text-right' })
                   ),
                   h(SplitEditor, { item: it, employees: selectableEmployees, onPatch: (patch) => updateItem(idx, patch) })
                 ))
@@ -1244,12 +1548,7 @@
                     apt && h('button', {
                       key: 'go',
                       type: 'button',
-                      onClick: () => {
-                        const err = validate();
-                        if (err) { setFormError(err); return; }
-                        setFormError('');
-                        onGoCheckout(build());
-                      },
+                      onClick: () => proceedSave('checkout'),
                       className: 'px-3 py-2.5 rounded-xl bg-emerald-600 text-white font-black',
                     }, '前往結帳'),
                     apt && h('button', { key: 'del', type: 'button', onClick: () => setConfirmDelete(true), className: 'px-3 py-2.5 rounded-xl bg-red-50 text-red-600 font-black' }, '刪除'),
@@ -1258,6 +1557,19 @@
             )
           )
         ),
+        pendingConflict && h(ConfirmModal, {
+          title: '預約時間提醒',
+          desc: `${pendingConflict.warnings.join('；')}。仍要儲存這筆預約嗎？`,
+          confirmText: '仍要儲存',
+          confirmClass: 'bg-[#8c6b4f]',
+          onCancel: () => setPendingConflict(null),
+          onConfirm: () => {
+            const action = pendingConflict.action;
+            setPendingConflict(null);
+            if (action === 'checkout') onGoCheckout(build());
+            else onSave(build());
+          },
+        }),
         confirmDelete && apt && h(ConfirmModal, {
           title: `確定刪除「${apt.customerName}」的預約？`,
           desc: `${apt.date || ''} ${apt.startTime || ''} ${apt.serviceName || ''}，刪除後將無法復原此筆預約紀錄。`,
@@ -1291,7 +1603,7 @@
         const cusRec = customers.find((x) => x.name === c.customerName);
         const remainWallet = Math.max(0, Number(cusRec?.wallet || 0));
         const usedWallet = Number(c.payments?.wallet || 0);
-        const itemText = (c.items || []).map((i) => i.serviceName).filter(Boolean).join('、') || '服務項目';
+        const itemText = (c.items || []).map((i) => itemLabel(i)).filter(Boolean).join('、') || '服務項目';
         const msg = formatBalanceMsg(lineTemplates?.balance, {
           name: c.customerName,
           date: c.date,
@@ -1308,10 +1620,11 @@
 
       const cus = customers.find((c) => c.name === customerName);
       const subtotal = items.reduce((s, i) => s + Number(i.price || 0), 0);
-      const lineDiscountAmount = lineDiscount ? 200 : 0;
-      const googleDiscountAmount = googleDiscount ? 100 : 0;
-      const customDisc = Math.max(0, Number(customDiscountAmount || 0));
-      const total = Math.max(0, subtotal - lineDiscountAmount - googleDiscountAmount - customDisc);
+      const totals = computeCheckoutTotals(subtotal, lineDiscount, googleDiscount, customDiscountAmount);
+      const lineDiscountAmount = totals.lineDiscountAmount;
+      const googleDiscountAmount = totals.googleDiscountAmount;
+      const customDisc = totals.customDisc;
+      const total = totals.total;
       const walletBal = Math.max(0, Number(cus?.wallet || 0));
 
       const applyWalletBalance = (targetTotal, currentPayments) => {
@@ -1332,7 +1645,7 @@
           setCustomerName(cName);
           const list = Array.isArray(checkoutApt.items) && checkoutApt.items.length > 0
             ? checkoutApt.items
-            : [{ id: `it_${Date.now()}`, serviceName: checkoutApt.serviceName || '', price: checkoutApt.price || 0, designerId: checkoutApt.designerId || employees[0]?.id || '', isDesignated: Boolean(checkoutApt.isDesignated), isProduct: false }];
+            : [{ id: newId('it'), serviceName: checkoutApt.serviceName || '', price: checkoutApt.price || 0, qty: 1, unitPrice: checkoutApt.price || 0, designerId: checkoutApt.designerId || employees[0]?.id || '', isDesignated: Boolean(checkoutApt.isDesignated), isProduct: false }];
           setItems(list);
           setLineDiscount(false);
           setGoogleDiscount(false);
@@ -1377,7 +1690,7 @@
         completingRef.current = true;
         setPendingComplete(false);
         const rec = {
-          id: `chk_${Date.now()}`,
+          id: newId('chk'),
           appointmentId: checkoutApt?.id || null,
           date,
           customerName: customerName.trim(),
@@ -1391,13 +1704,16 @@
           total,
           payments: { cash: Number(payments.cash || 0), linePay: Number(payments.linePay || 0), transfer: Number(payments.transfer || 0), wallet: Number(payments.wallet || 0) },
           notes: notes.trim(),
+          originalTotal: total,
+          refundedTotal: 0,
+          updatedAt: new Date().toISOString(),
         };
         setCheckouts((p) => [...p, rec]);
         if (Number(payments.wallet || 0) > 0 && cus) {
-          setCustomers((p) => p.map((c) => (c.id === cus.id ? { ...c, wallet: Math.max(0, Number(c.wallet || 0) - Number(payments.wallet || 0)) } : c)));
+          setCustomers((p) => p.map((c) => (c.id === cus.id ? { ...c, wallet: Math.max(0, Number(c.wallet || 0) - Number(payments.wallet || 0)), updatedAt: new Date().toISOString() } : c)));
         }
         if (checkoutApt?.id) {
-          setAppointments((p) => p.map((a) => (a.id === checkoutApt.id ? { ...a, status: 'completed' } : a)));
+          setAppointments((p) => p.map((a) => (a.id === checkoutApt.id ? { ...a, status: 'completed', updatedAt: new Date().toISOString() } : a)));
         }
         setToastMsg('');
         loadedAptIdRef.current = null;
@@ -1447,7 +1763,7 @@
             services.map((s) => h('button', {
               key: s.id,
               type: 'button',
-              onClick: () => { setItems((p) => [...p, { id: `it_${Date.now()}_${p.length}`, serviceName: s.name, price: s.price, designerId: employees[0]?.id || '', isDesignated: true, isProduct: Boolean(s.isProduct) }]); setAddOpen(false); },
+              onClick: () => { setItems((p) => [...p, { id: newId('it'), serviceName: s.name, price: s.price, qty: 1, unitPrice: s.price, designerId: employees[0]?.id || '', isDesignated: true, isProduct: Boolean(s.isProduct) }]); setAddOpen(false); },
               className: 'px-2 py-1 rounded bg-white border text-[11px]',
             }, `${s.name} ($${s.price})`))
           ),
@@ -1462,25 +1778,26 @@
                 h('input', { type: 'checkbox', checked: Boolean(it.isDesignated), onChange: (e) => patchItem({ isDesignated: e.target.checked }) }),
                 '指定'
               ),
-              h('input', { type: 'number', value: it.price, onChange: (e) => patchItem({ price: Math.max(0, Number(e.target.value || 0)) }), className: 'w-20 rounded-lg border px-2 py-1 text-right bg-white' }),
+              h(QtyEditor, { item: it, onPatch: patchItem }),
+              h('input', { type: 'number', value: it.price, title: '總價（單價×數量，可直接改）', onChange: (e) => patchItem({ price: Math.max(0, Number(e.target.value || 0)) }), className: 'w-20 rounded-lg border px-2 py-1 text-right bg-white' }),
               items.length > 1 && h('button', { type: 'button', onClick: () => setItems((p) => p.filter((_, i) => i !== idx)), className: 'text-red-500' }, '×'),
               h(SplitEditor, { item: it, employees, onPatch: patchItem })
             );
           }),
           h('div', { className: 'flex flex-wrap gap-3' },
             h('label', { className: 'flex items-center gap-1.5' },
-              h('input', { type: 'checkbox', checked: lineDiscount, onChange: (e) => { const next = e.target.checked; setLineDiscount(next); setPayments((prev) => applyWalletBalance(Math.max(0, subtotal - (next ? 200 : 0) - (googleDiscount ? 100 : 0) - customDisc), prev)); } }),
+              h('input', { type: 'checkbox', checked: lineDiscount, onChange: (e) => { const next = e.target.checked; setLineDiscount(next); setPayments((prev) => applyWalletBalance(computeCheckoutTotals(subtotal, next, googleDiscount, customDiscountAmount).total, prev)); } }),
               'LINE 點數折抵 (-$200)'
             ),
             h('label', { className: 'flex items-center gap-1.5' },
-              h('input', { type: 'checkbox', checked: googleDiscount, onChange: (e) => { const next = e.target.checked; setGoogleDiscount(next); setPayments((prev) => applyWalletBalance(Math.max(0, subtotal - (lineDiscount ? 200 : 0) - (next ? 100 : 0) - customDisc), prev)); } }),
+              h('input', { type: 'checkbox', checked: googleDiscount, onChange: (e) => { const next = e.target.checked; setGoogleDiscount(next); setPayments((prev) => applyWalletBalance(computeCheckoutTotals(subtotal, lineDiscount, next, customDiscountAmount).total, prev)); } }),
               'Google 評論折抵 (-$100)'
             )
           ),
           h('div', { className: 'p-3 rounded-xl bg-[#fcfaf7] border border-[#e6dcd0] space-y-2' },
             h('div', { className: 'text-[#6e5540]' }, '自訂折扣（選填）'),
             h('div', { className: 'flex flex-wrap gap-2 items-center' },
-              h('input', { type: 'number', value: customDiscountAmount || '', onChange: (e) => { const val = Math.max(0, Number(e.target.value || 0)); setCustomDiscountAmount(val); setPayments((prev) => applyWalletBalance(Math.max(0, subtotal - lineDiscountAmount - googleDiscountAmount - val), prev)); }, placeholder: '折扣金額', className: 'w-28 rounded-lg border bg-white px-2.5 py-1.5 text-right' }),
+              h('input', { type: 'number', value: customDiscountAmount || '', onChange: (e) => { const val = Math.max(0, Number(e.target.value || 0)); setCustomDiscountAmount(val); setPayments((prev) => applyWalletBalance(computeCheckoutTotals(subtotal, lineDiscount, googleDiscount, val).total, prev)); }, placeholder: '折扣金額', className: 'w-28 rounded-lg border bg-white px-2.5 py-1.5 text-right' }),
               h('input', { value: customDiscountReason, onChange: (e) => setCustomDiscountReason(e.target.value), placeholder: '折扣原因', className: 'flex-1 min-w-[140px] rounded-lg border bg-white px-2.5 py-1.5' }),
               h('select', { value: customDiscountBearer, onChange: (e) => setCustomDiscountBearer(e.target.value), className: 'rounded-lg border bg-white px-2.5 py-1.5' },
                 h('option', { value: 'company' }, '算公司的（不扣抽成）'),
@@ -1518,7 +1835,7 @@
           ),
           dayCheckouts.map((c) => h('div', { key: c.id, className: 'p-3 rounded-xl bg-[#fcfaf7] border flex flex-wrap justify-between items-center gap-2' },
             h('div', { className: 'space-y-1' },
-              h('div', null, `${c.customerName} · ${(c.items || []).map((i) => i.serviceName).join('、')}`),
+              h('div', null, `${c.customerName} · ${(c.items || []).map((i) => itemLabel(i)).join('、')}`),
               (c.items || []).some((i) => hasSplit(i)) && h('div', { className: 'text-[11px] text-[#3b5998]' }, (c.items || []).filter((i) => hasSplit(i)).map((i) => `${i.serviceName}：${itemDesignerText(i, (id) => (employees.find((e) => e.id === id) || {}).name)}`).join('；')),
               (() => {
                 const p = c.payments || {};
@@ -1555,12 +1872,12 @@
           onConfirm: () => {
             const c = pendingDeleteCheckout;
             setCheckouts((p) => p.filter((x) => x.id !== c.id));
-            if (c.appointmentId) setAppointments((p) => p.map((a) => (a.id === c.appointmentId ? { ...a, status: 'scheduled' } : a)));
+            if (c.appointmentId) setAppointments((p) => p.map((a) => (a.id === c.appointmentId ? { ...a, status: 'scheduled', updatedAt: new Date().toISOString() } : a)));
             const walletRefund = Number(c.payments?.wallet || 0);
             if (walletRefund > 0) setCustomers((p) => {
               let refunded = false;
               return p.map((cus) => {
-                if (!refunded && cus.name === c.customerName) { refunded = true; return { ...cus, wallet: Number(cus.wallet || 0) + walletRefund }; }
+                if (!refunded && cus.name === c.customerName) { refunded = true; return { ...cus, wallet: Number(cus.wallet || 0) + walletRefund, updatedAt: new Date().toISOString() }; }
                 return cus;
               });
             });
@@ -1580,6 +1897,9 @@
                 onClick: () => {
                   const amt = Number(adjustModal.amount || 0);
                   if (!amt || !Number.isFinite(amt)) return;
+                  const check = applyCheckoutAdjustment(adjustModal.checkout, amt, adjustModal.designerId, adjustModal.reason);
+                  if (check.error) { setToastMsg(check.error); return; }
+                  setToastMsg('');
                   setPendingAdjust({ ...adjustModal, amount: amt });
                 },
                 className: 'flex-1 py-2 rounded-xl bg-[#8c6b4f] text-white font-black',
@@ -1598,11 +1918,21 @@
             completingRef.current = true;
             setTimeout(() => { completingRef.current = false; }, 800);
             const adj = pendingAdjust;
-            setCheckouts((prev) => prev.map((chk) => chk.id === adj.checkout.id ? {
-              ...chk,
-              total: Number(chk.total || 0) + adj.amount,
-              items: [...(chk.items || []), { id: `adj_${Date.now()}`, serviceName: `業績調整/退款${adj.reason ? `(${adj.reason})` : ''}`, price: adj.amount, designerId: adj.designerId, isDesignated: true, isProduct: false }],
-            } : chk));
+            const result = applyCheckoutAdjustment(adj.checkout, adj.amount, adj.designerId, adj.reason);
+            if (result.error) { setToastMsg(result.error); setPendingAdjust(null); return; }
+            setCheckouts((prev) => prev.map((chk) => (chk.id === adj.checkout.id ? result.checkout : chk)));
+            if (result.walletRefund > 0) {
+              setCustomers((prev) => {
+                let refunded = false;
+                return prev.map((cus) => {
+                  if (!refunded && cus.name === adj.checkout.customerName) {
+                    refunded = true;
+                    return { ...cus, wallet: Number(cus.wallet || 0) + result.walletRefund, updatedAt: new Date().toISOString() };
+                  }
+                  return cus;
+                });
+              });
+            }
             setPendingAdjust(null);
             setAdjustModal(null);
           },
@@ -1622,7 +1952,7 @@
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex flex-wrap gap-2' },
           h('input', { value: newName, onChange: (e) => setNewName(e.target.value), placeholder: '新顧客姓名', className: 'flex-1 min-w-[120px] rounded-xl border px-3 py-2' }),
           h('input', { value: newPhone, onChange: (e) => setNewPhone(e.target.value), placeholder: '電話', className: 'flex-1 min-w-[120px] rounded-xl border px-3 py-2' }),
-          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setCustomers((p) => [...p, { id: `cus_${Date.now()}`, name: newName.trim(), phone: newPhone.trim(), wallet: 0, notes: '' }]); setNewName(''); setNewPhone(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增顧客')
+          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setCustomers((p) => [...p, { id: newId('cus'), name: newName.trim(), phone: newPhone.trim(), wallet: 0, notes: '', updatedAt: new Date().toISOString() }]); setNewName(''); setNewPhone(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增顧客')
         ),
         h('div', { className: 'flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9c826b]' },
           h('span', null, `目前共 ${customers.length} 位顧客（搜尋結果 ${list.length} 位）`)
@@ -1659,7 +1989,7 @@
             h('input', { value: editing.notes || '', onChange: (e) => setEditing({ ...editing, notes: e.target.value }), placeholder: '備註', className: 'w-full border rounded-xl px-3 py-2' }),
             h('div', { className: 'flex gap-2' },
               h('button', { type: 'button', onClick: () => setEditing(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
-              h('button', { type: 'button', onClick: () => { if (!editing.name.trim()) return; setCustomers((p) => p.map((x) => (x.id === editing.id ? { ...x, name: editing.name.trim(), phone: (editing.phone || '').trim(), notes: editing.notes || '' } : x))); setEditing(null); }, className: 'flex-1 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '儲存')
+              h('button', { type: 'button', onClick: () => { if (!editing.name.trim()) return; setCustomers((p) => p.map((x) => (x.id === editing.id ? { ...x, name: editing.name.trim(), phone: (editing.phone || '').trim(), notes: editing.notes || '', updatedAt: new Date().toISOString() } : x))); setEditing(null); }, className: 'flex-1 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '儲存')
             )
           )
         ),
@@ -1707,9 +2037,9 @@
         topupGuardRef.current = true;
         setTimeout(() => { topupGuardRef.current = false; }, 800);
         if (existingId) {
-          if (initWallet > 0) setCustomers((p) => p.map((c) => (c.id === existingId ? { ...c, wallet: Number(c.wallet || 0) + initWallet } : c)));
+          if (initWallet > 0) setCustomers((p) => p.map((c) => (c.id === existingId ? { ...c, wallet: Number(c.wallet || 0) + initWallet, updatedAt: new Date().toISOString() } : c)));
         } else {
-          setCustomers((p) => [...p, { id: `cus_${Date.now()}`, name, phone, wallet: initWallet, notes: '' }]);
+          setCustomers((p) => [...p, { id: newId('cus'), name, phone, wallet: initWallet, notes: '', updatedAt: new Date().toISOString() }]);
         }
         setNewCusName(''); setNewCusPhone(''); setNewCusWallet('');
         setPendingAddTopup(null);
@@ -1740,7 +2070,7 @@
           h('div', { className: 'flex flex-wrap gap-2' },
             h('input', { type: 'number', value: newAmt, onChange: (e) => setNewAmt(e.target.value), placeholder: '儲值金額', className: 'w-28 rounded-xl border px-3 py-1.5' }),
             h('input', { type: 'number', value: newBonus, onChange: (e) => setNewBonus(e.target.value), placeholder: '贈送金額', className: 'w-28 rounded-xl border px-3 py-1.5' }),
-            h('button', { type: 'button', onClick: () => { if (!(Number(newAmt) > 0) || Number(newBonus || 0) < 0) return; setTopupPlans((p) => [...p, { id: `tp_${Date.now()}`, amount: Number(newAmt), bonus: Math.max(0, Number(newBonus || 0)) }]); setNewAmt(''); setNewBonus(''); }, className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增方案')
+            h('button', { type: 'button', onClick: () => { if (!(Number(newAmt) > 0) || Number(newBonus || 0) < 0) return; setTopupPlans((p) => [...p, { id: newId('tp'), amount: Number(newAmt), bonus: Math.max(0, Number(newBonus || 0)) }]); setNewAmt(''); setNewBonus(''); }, className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增方案')
           ),
           h('div', { className: 'flex flex-wrap gap-2' },
             topupPlans.map((tp) => h('span', { key: tp.id, className: 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#faf6f0] border' }, `儲 $${tp.amount} 送 $${tp.bonus}`, h('button', { type: 'button', onClick: () => setPendingDeletePlan(tp), className: 'text-red-500' }, '×')))
@@ -1789,7 +2119,7 @@
             h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, `目前餘額 $${pending.customer.wallet || 0}，儲值後將變為 $${Number(pending.customer.wallet || 0) + Number(pending.plan.amount || 0) + Number(pending.plan.bonus || 0)}。請確認顧客與方案正確。`),
             h('div', { className: 'flex gap-2' },
               h('button', { type: 'button', onClick: () => setPending(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
-              h('button', { type: 'button', onClick: () => { if (topupGuardRef.current) return; topupGuardRef.current = true; const add = Number(pending.plan.amount || 0) + Number(pending.plan.bonus || 0); setCustomers((p) => p.map((c) => (c.id === pending.customer.id ? { ...c, wallet: Number(c.wallet || 0) + add } : c))); setPending(null); setTimeout(() => { topupGuardRef.current = false; }, 800); }, className: 'flex-1 py-2 rounded-xl bg-emerald-600 text-white font-black' }, '確定儲值')
+              h('button', { type: 'button', onClick: () => { if (topupGuardRef.current) return; topupGuardRef.current = true; const add = Number(pending.plan.amount || 0) + Number(pending.plan.bonus || 0); setCustomers((p) => p.map((c) => (c.id === pending.customer.id ? { ...c, wallet: Number(c.wallet || 0) + add, updatedAt: new Date().toISOString() } : c))); setPending(null); setTimeout(() => { topupGuardRef.current = false; }, 800); }, className: 'flex-1 py-2 rounded-xl bg-emerald-600 text-white font-black' }, '確定儲值')
             )
           )
         )
@@ -1834,7 +2164,7 @@
           confirmText: '確定新增',
           confirmClass: 'bg-[#8c6b4f]',
           onCancel: () => setPendingAdd(null),
-          onConfirm: () => { const a = pendingAdd; setLedger((p) => [{ id: `lg_${Date.now()}`, date: todayStr(), type: a.type, category: a.category, amount: a.amount, notes: a.notes }, ...p]); setAmount(''); setNotes(''); setPendingAdd(null); },
+          onConfirm: () => { const a = pendingAdd; setLedger((p) => [{ id: newId('lg'), date: todayStr(), type: a.type, category: a.category, amount: a.amount, notes: a.notes, updatedAt: new Date().toISOString() }, ...p]); setAmount(''); setNotes(''); setPendingAdd(null); },
         }),
         pendingDelete && h(ConfirmModal, {
           title: `確定刪除「${pendingDelete.category} $${pendingDelete.amount}」紀錄？`,
@@ -1980,15 +2310,15 @@
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex gap-2' },
           h('input', { value: newName, onChange: (e) => setNewName(e.target.value), placeholder: '新增人員姓名', className: 'flex-1 rounded-xl border px-3 py-2' }),
-          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: `emp_${Date.now()}`, name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
+          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: newId('emp'), name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
         ),
         h('div', { className: 'space-y-2.5' },
           employees.map((e) => h('div', { key: e.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2.5' },
             h('div', { className: 'flex flex-wrap items-center gap-2' },
               h('input', { type: 'color', value: e.color || '#D4A373', onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, color: ev.target.value } : x))), className: 'w-8 h-8 rounded border cursor-pointer' }),
-              h('input', { value: e.name, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, name: ev.target.value } : x))), className: 'w-24 rounded-lg border px-2 py-1' }),
-              h('select', { value: e.role, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, role: ev.target.value } : x))), className: 'rounded-lg border px-2 py-1' }, h('option', { value: 'admin' }, '管理者'), h('option', { value: 'designer' }, '設計師')),
-              h('input', { value: e.password, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, password: ev.target.value } : x))), placeholder: '密碼', className: 'w-20 rounded-lg border px-2 py-1' }),
+              h('input', { key: `name_${e.id}_${e.name}`, defaultValue: e.name, title: '姓名不可空白，離開欄位後儲存', onBlur: (ev) => { const v = ev.target.value.trim(); if (!v) { ev.target.value = e.name; return; } if (v !== e.name) setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, name: v } : x))); }, className: 'w-24 rounded-lg border px-2 py-1' }),
+              h('select', { value: e.role, title: '最後一位管理者不可降級', onChange: (ev) => { if (e.role === 'admin' && ev.target.value !== 'admin' && employees.filter((x) => x.role === 'admin').length <= 1) return; setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, role: ev.target.value } : x))); }, className: 'rounded-lg border px-2 py-1' }, h('option', { value: 'admin' }, '管理者'), h('option', { value: 'designer' }, '設計師')),
+              h('input', { key: `pw_${e.id}`, type: 'password', defaultValue: e.password, title: '密碼至少 4 碼，離開欄位後儲存', onBlur: (ev) => { const v = ev.target.value; if (v.length < 4) { ev.target.value = e.password; return; } if (v !== e.password) setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, password: v } : x))); }, placeholder: '密碼（至少4碼）', className: 'w-28 rounded-lg border px-2 py-1' }),
               h('span', { className: 'text-[#9c826b]' }, '底薪'),
               h('input', { type: 'number', value: e.baseSalary || 0, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, baseSalary: Math.max(0, Number(ev.target.value || 0)) } : x))), className: 'w-20 rounded-lg border px-2 py-1' }),
               h('span', { className: 'text-[#9c826b]' }, '抽成門檻'),
@@ -2074,7 +2404,9 @@
 
     // CSV 匯出（換系統/試算表用）：UTF-8 BOM 讓 Excel 正確顯示繁體中文
     function csvCell(value) {
-      const text = value === null || value === undefined ? '' : String(value);
+      let text = value === null || value === undefined ? '' : String(value);
+      // 公式注入中和：開頭 = + - @ 的文字加前綴單引號；電話保留 0 的 ="09xx" 格式除外。
+      if (/^[=+\-@\t\r]/.test(text) && !/^="[\d+\- ]*"$/.test(text)) text = "'" + text;
       return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
     }
     function buildCsv(rows) {
@@ -2113,7 +2445,7 @@
       const sorted = [...(Array.isArray(checkouts) ? checkouts : [])].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
       sorted.forEach((c) => {
         const items = Array.isArray(c.items) ? c.items : [];
-        const itemText = items.map((i) => `${i.serviceName || ''}($${Number(i.price || 0)})`).join('、');
+        const itemText = items.map((i) => `${itemLabel(i)}($${Number(i.price || 0)})`).join('、');
         const designers = items.map((i) => (hasSplit(i)
           ? i.splits.map((sp) => `${empName[sp.designerId] || ''}($${Number(sp.amount || 0)})`).join('、')
           : (empName[i.designerId] || ''))).filter(Boolean).join('、');
@@ -2199,7 +2531,7 @@
 
       const addSrv = () => {
         if (!name.trim() || Number(price || 0) < 0 || !Number.isFinite(Number(price || 0))) return;
-        setServices((prev) => [...prev, { id: `srv_${Date.now()}`, category, name: name.trim(), price: Math.max(0, Number(price || 0)), duration: 60, isProduct: category === '產品' }]);
+        setServices((prev) => [...prev, { id: newId('srv'), category, name: name.trim(), price: Math.max(0, Number(price || 0)), duration: 60, isProduct: category === '產品' }]);
         setExpandedCats((prev) => ({ ...prev, [category]: true }));
         setName(''); setPrice('');
       };
@@ -2323,7 +2655,7 @@
           h('div', { className: 'flex flex-wrap gap-2' },
             h('input', { type: 'number', value: newTpAmt, onChange: (e) => setNewTpAmt(e.target.value), placeholder: '儲值金額', className: 'w-28 rounded-xl border px-3 py-1.5' }),
             h('input', { type: 'number', value: newTpBonus, onChange: (e) => setNewTpBonus(e.target.value), placeholder: '贈送金額', className: 'w-28 rounded-xl border px-3 py-1.5' }),
-            h('button', { type: 'button', onClick: () => { if (!(Number(newTpAmt) > 0) || Number(newTpBonus || 0) < 0) return; setTopupPlans((p) => [...p, { id: `tp_${Date.now()}`, amount: Number(newTpAmt), bonus: Math.max(0, Number(newTpBonus || 0)) }]); setNewTpAmt(''); setNewTpBonus(''); }, className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增方案')
+            h('button', { type: 'button', onClick: () => { if (!(Number(newTpAmt) > 0) || Number(newTpBonus || 0) < 0) return; setTopupPlans((p) => [...p, { id: newId('tp'), amount: Number(newTpAmt), bonus: Math.max(0, Number(newTpBonus || 0)) }]); setNewTpAmt(''); setNewTpBonus(''); }, className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增方案')
           ),
           h('div', { className: 'flex flex-wrap gap-2' }, topupPlans.map((tp) => h('span', { key: tp.id, className: 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#faf6f0] border' }, `儲 $${tp.amount} 送 $${tp.bonus}`, h('button', { type: 'button', onClick: () => setPendingDeletePlan(tp), className: 'text-red-500' }, '×'))))
         ),
@@ -2404,6 +2736,7 @@
       const [storeBonus, setStoreBonus] = useState(() => ({ ...DEFAULT_STORE_BONUS, ...(isPlainObject(init?.storeBonus) ? init.storeBonus : {}) }));
       const [personalBonus, setPersonalBonus] = useState(() => ({ ...DEFAULT_PERSONAL_BONUS, ...(isPlainObject(init?.personalBonus) ? init.personalBonus : {}), tiers: Array.isArray(init?.personalBonus?.tiers) ? init.personalBonus.tiers : DEFAULT_PERSONAL_BONUS.tiers }));
       const [lineTemplates, setLineTemplates] = useState(() => (init?.lineTemplates ? { ...DEFAULT_LINE_TEMPLATES, ...init.lineTemplates } : DEFAULT_LINE_TEMPLATES));
+      const [deletedIds, setDeletedIds] = useState(() => normalizeDeletedIds(init?.deletedIds));
 
       const [currentUser, setCurrentUser] = useState(null);
       const [loginSelectedId, setLoginSelectedId] = useState(() => employees[0]?.id || 'emp_1');
@@ -2424,36 +2757,41 @@
       const saveTimerRef = useRef(null);
       const initialCloudDoneRef = useRef(!db);
       const payloadRef = useRef(null);
+      const recoveredNoticeRef = useRef('');
+      const dirtyLocalRef = useRef(false);
+      const prevIdsRef = useRef(null);
 
-      const buildPayload = () => ({ employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus, lineTemplates });
+      const buildPayload = () => ({ employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus, lineTemplates, deletedIds });
       payloadRef.current = buildPayload();
 
       const applyData = (raw, options) => {
         const d = sanitizeData(raw);
         if (!d) return null;
-        const opts = options || {};
         const current = payloadRef.current || {};
         const next = { ...current };
-        const keepIfSuspiciousEmpty = (key, setter) => {
+        // 墓碑永遠 union，刪除過的紀錄不因合併/還原/舊裝置而復活。
+        const mergedDeleted = mergeDeletedIds(current.deletedIds, d.deletedIds);
+        const tombstones = tombstoneSet(mergedDeleted);
+        next.deletedIds = mergedDeleted;
+        setDeletedIds(mergedDeleted);
+        const setArray = (key, setter, guardNonEmpty) => {
           if (!Array.isArray(d[key])) return;
-          // 防資料消失：雲端某欄位突然變空、但本機還有資料時，先保留本機並備份，不直接清空。
-          if (opts.fromCloud && d[key].length === 0 && Array.isArray(current[key]) && current[key].length > 0) {
-            saveLocalBackup(d, 'cloud-empty-' + key);
-            setCloudStatus('偵測到雲端部分資料為空，已保留本機資料');
-            return;
-          }
-          next[key] = d[key];
-          setter(d[key]);
+          if (guardNonEmpty && d[key].length === 0 && Array.isArray(current[key]) && current[key].length > 0) return;
+          const filtered = COLLECTION_FIELDS.includes(key)
+            ? d[key].filter((rec) => !rec.id || !tombstones.has(String(rec.id)))
+            : d[key];
+          next[key] = filtered;
+          setter(filtered);
         };
-        if (Array.isArray(d.employees) && d.employees.length > 0) { next.employees = d.employees; setEmployees(d.employees); }
-        keepIfSuspiciousEmpty('services', setServices);
-        if (Array.isArray(d.categories) && d.categories.length > 0) { next.categories = d.categories; setCategories(d.categories); }
-        keepIfSuspiciousEmpty('customers', setCustomers);
-        keepIfSuspiciousEmpty('topupPlans', setTopupPlans);
-        keepIfSuspiciousEmpty('appointments', setAppointments);
-        keepIfSuspiciousEmpty('checkouts', setCheckouts);
-        keepIfSuspiciousEmpty('daysOff', setDaysOff);
-        keepIfSuspiciousEmpty('ledger', setLedger);
+        setArray('employees', setEmployees, true);
+        setArray('services', setServices, false);
+        setArray('categories', setCategories, true);
+        setArray('customers', setCustomers, false);
+        setArray('topupPlans', setTopupPlans, false);
+        setArray('appointments', setAppointments, false);
+        setArray('checkouts', setCheckouts, false);
+        setArray('daysOff', setDaysOff, false);
+        setArray('ledger', setLedger, false);
         if (isPlainObject(d.promo)) { next.promo = { ...DEFAULT_PROMO, ...d.promo }; setPromo(next.promo); }
         if (isPlainObject(d.storeBonus)) { next.storeBonus = { ...DEFAULT_STORE_BONUS, ...d.storeBonus }; setStoreBonus(next.storeBonus); }
         if (isPlainObject(d.personalBonus)) {
@@ -2473,7 +2811,9 @@
       const downloadBackup = (payload, label) => {
         try {
           const now = new Date();
-          const stamp = now.toISOString().slice(0, 16).replace(/[:T]/g, '-');
+          const pad2 = (n) => String(n).padStart(2, '0');
+          const localStamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}`;
+          const stamp = localStamp;
           const exportedAt = now.toISOString();
           const blob = new Blob([JSON.stringify({ app: 'one-beauty-salon', version: 2, exportedAt, counts: backupCounts(payload), data: payload }, null, 2)], { type: 'application/json' });
           const url = URL.createObjectURL(blob);
@@ -2484,7 +2824,7 @@
           a.click();
           document.body.removeChild(a);
           setTimeout(() => URL.revokeObjectURL(url), 1000);
-          return { exportedAt, exportedAtLabel: exportedAt.slice(0, 16).replace('T', ' '), counts: backupCounts(payload) };
+          return { exportedAt, exportedAtLabel: `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`, counts: backupCounts(payload) };
         } catch (_) { return null; }
       };
 
@@ -2502,6 +2842,32 @@
         }
       };
 
+      // 本機救援：新增預約若只存進手機本機、還沒成功寫入雲端就重開，
+      // 雲端舊資料會蓋過畫面。首次載入雲端時，把本機有、雲端沒有的
+      // 預約/顧客/結帳紀錄合併回來並重新同步，避免整批消失。
+      const collectLocalSources = () => {
+        const sources = [];
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (raw) sources.push(sanitizeData(JSON.parse(raw)));
+        } catch (_) {}
+        try {
+          const raw = localStorage.getItem(BACKUP_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            sources.push(sanitizeData(parsed && parsed.data ? parsed.data : parsed));
+          }
+        } catch (_) {}
+        return sources.filter(Boolean);
+      };
+      const mergeExtraSources = (merged, sources) => {
+        let result = merged;
+        (Array.isArray(sources) ? sources : []).forEach((src) => {
+          result = mergePayloads(result, src, { preferLocal: true, preferLocalSettings: true });
+        });
+        return result;
+      };
+
       useEffect(() => {
         if (!CLOUD_DOC_REF) {
           initialCloudDoneRef.current = true;
@@ -2517,47 +2883,68 @@
             (snap) => {
               if (cancelled) return;
               if (!snap.exists()) {
-                // 只有在成功確認雲端文件不存在後，才允許用本機/預設資料建立雲端文件。
                 initialCloudDoneRef.current = true;
+                lastSyncedJsonRef.current = null;
                 setCloudWriteEnabled(true);
                 setInitialLoaded(true);
                 setCloudStatus('雲端尚無資料，將以本機資料建立');
+                return;
+              }
+              // 本機寫入的回聲快照不代表已到伺服器，絕不顯示已同步。
+              if (snap.metadata && snap.metadata.hasPendingWrites) {
+                setCloudStatus(recoveredNoticeRef.current || '儲存中...');
                 return;
               }
               const rawCloud = snap.data();
               const cloudNotesNeedCleaning = customersNeedNoteCleaning(rawCloud && rawCloud.customers);
               const d = sanitizeData(rawCloud) || {};
               const isFirst = !initialCloudDoneRef.current;
-              if (!isFirst && snap.metadata && snap.metadata.hasPendingWrites) {
-                setCloudStatus('雲端已同步');
-                return;
-              }
-              if (!isFirst && pendingSaveRef.current) {
-                // 本機有尚未儲存的修改時，不讓遠端快照直接蓋掉；先備份遠端版本。
-                saveLocalBackup(d, 'remote-conflict');
-                setCloudStatus('偵測到其他裝置更新，已先備份，本機修改將優先儲存');
-                return;
-              }
+              const dirty = Boolean(pendingSaveRef.current || dirtyLocalRef.current);
+              // 先收集合併來源再寫備份，避免覆寫唯一救援副本。
+              const localSources = (isFirst || dirtyLocalRef.current) ? collectLocalSources() : null;
               if (isFirst) {
                 try {
                   const rawLocal = localStorage.getItem(STORAGE_KEY);
-                  if (rawLocal) saveLocalBackup(JSON.parse(rawLocal), 'before-cloud-load');
+                  if (rawLocal) {
+                    localStorage.setItem(BACKUP_KEY + '_before_cloud_load', JSON.stringify({ savedAt: new Date().toISOString(), reason: 'before-cloud-load', data: JSON.parse(rawLocal) }));
+                  }
                 } catch (_) {}
               }
-              const next = applyData(d, { fromCloud: true });
-              // 備註有被清理時不標記為已同步，讓儲存流程把清乾淨的版本寫回雲端。
-              if (next) lastSyncedJsonRef.current = cloudNotesNeedCleaning ? null : JSON.stringify(next);
+              let base = null;
+              try { base = lastSyncedJsonRef.current ? JSON.parse(lastSyncedJsonRef.current) : null; } catch (_) { base = null; }
+              // 雲端快照一律與本機逐筆合併（墓碑保護），斷線重連與多裝置都不整包蓋掉。
+              let merged = mergePayloads(payloadRef.current || {}, d, { preferLocal: dirty, preferLocalSettings: dirty, base });
+              if (localSources) merged = mergeExtraSources(merged, localSources);
+              let recovered = 0;
+              COLLECTION_FIELDS.forEach((field) => {
+                const cloudIds = new Set((Array.isArray(d[field]) ? d[field] : []).map((r) => r && r.id).filter(Boolean).map(String));
+                (Array.isArray(merged[field]) ? merged[field] : []).forEach((r) => {
+                  if (r && r.id && !cloudIds.has(String(r.id))) recovered += 1;
+                });
+              });
+              const next = applyData(merged, { fromCloud: true }) || merged;
+              const needsSave = dirty || recovered > 0 || cloudNotesNeedCleaning
+                || JSON.stringify(next) !== JSON.stringify(mergePayloads(d, d, { preferLocal: true, preferLocalSettings: true }));
+              if (needsSave) {
+                lastSyncedJsonRef.current = null;
+                if (recovered > 0) recoveredNoticeRef.current = `已找回本機紀錄 ${recovered} 筆，同步中...`;
+                setCloudStatus(recoveredNoticeRef.current || '儲存中...');
+              } else {
+                lastSyncedJsonRef.current = JSON.stringify(next);
+                recoveredNoticeRef.current = '';
+                setCloudStatus('雲端已同步');
+              }
               initialCloudDoneRef.current = true;
               setCloudWriteEnabled(true);
               setInitialLoaded(true);
-              setCloudStatus('雲端已同步');
             },
-            () => {
+            (err) => {
               if (cancelled) return;
-              // 讀取失敗時只用本機資料，絕不把預設值/舊資料寫回雲端，避免覆蓋雲端設定。
+              // 讀取失敗只用本機資料，保留 dirty/pending，重連後合併同步。
               setCloudWriteEnabled(false);
               setInitialLoaded(true);
-              setCloudStatus('同步離線（本機模式，不會覆蓋雲端）');
+              const reason = err && (err.code || err.message) ? String(err.code || err.message).slice(0, 60) : '未知錯誤';
+              setCloudStatus(`同步離線（本機模式，重新連線後自動同步）：${reason}`);
               retryTimer = setTimeout(() => { if (!cancelled) subscribe(); }, 20000);
             }
           );
@@ -2576,11 +2963,14 @@
         const json = JSON.stringify(payload);
         if (json === lastSyncedJsonRef.current) {
           pendingSaveRef.current = null;
+          dirtyLocalRef.current = false;
           return undefined;
         }
         pendingSaveRef.current = payload;
+        if (CLOUD_DOC_REF && cloudWriteEnabled) setCloudStatus(recoveredNoticeRef.current || '儲存中...');
+        else if (CLOUD_DOC_REF) setCloudStatus('已存本機（雲端未連線，重新連線後自動同步）');
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = setTimeout(() => {
+        const attemptSave = (attempt) => {
           const toSave = pendingSaveRef.current;
           if (!toSave) return;
           const toSaveJson = JSON.stringify(toSave);
@@ -2591,22 +2981,83 @@
               if (prev) saveLocalBackup(prev, 'before-overwrite');
             }
             localStorage.setItem(STORAGE_KEY, toSaveJson);
+            localStorage.setItem(STORAGE_KEY + '_saved_at', new Date().toISOString());
           } catch (_) {}
           if (!CLOUD_DOC_REF || !cloudWriteEnabled) {
-            pendingSaveRef.current = null;
-            if (CLOUD_DOC_REF) setCloudStatus('已存本機（雲端未連線，不會覆蓋雲端）');
+            // 本機模式保留 pending/dirty，重連後由儲存流程交易合併上雲端。
+            dirtyLocalRef.current = true;
+            if (CLOUD_DOC_REF) setCloudStatus('已存本機（雲端未連線，重新連線後自動同步）');
             return;
           }
-          setDoc(CLOUD_DOC_REF, { ...toSave, _meta: { schemaVersion: 2, updatedAt: new Date().toISOString() } }, { merge: true })
-            .then(() => {
-              if (pendingSaveRef.current === toSave) pendingSaveRef.current = null;
-              lastSyncedJsonRef.current = toSaveJson;
+          let base = null;
+          try { base = lastSyncedJsonRef.current ? JSON.parse(lastSyncedJsonRef.current) : null; } catch (_) { base = null; }
+          const writeMerged = async () => {
+            if (db && typeof runTransaction === 'function') {
+              return runTransaction(db, async (tx) => {
+                const snap = await tx.get(CLOUD_DOC_REF);
+                const cloud = snap.exists() ? (sanitizeData(snap.data()) || {}) : {};
+                const merged = mergePayloads(toSave, cloud, { preferLocal: true, preferLocalSettings: true, base });
+                tx.set(CLOUD_DOC_REF, { ...merged, _meta: { schemaVersion: 3, updatedAt: new Date().toISOString() } }, { merge: true });
+                return merged;
+              });
+            }
+            await setDoc(CLOUD_DOC_REF, { ...toSave, _meta: { schemaVersion: 3, updatedAt: new Date().toISOString() } }, { merge: true });
+            return toSave;
+          };
+          writeMerged()
+            .then((merged) => {
+              if (pendingSaveRef.current !== toSave) {
+                // 已有更新的修改排隊中，不顯示已同步，也不覆寫畫面。
+                setCloudStatus('儲存中...');
+                return;
+              }
+              let finalPayload = merged;
+              if (JSON.stringify(merged) !== toSaveJson) {
+                finalPayload = applyData(merged, { fromCloud: true }) || merged;
+              }
+              pendingSaveRef.current = null;
+              dirtyLocalRef.current = false;
+              lastSyncedJsonRef.current = JSON.stringify(finalPayload);
+              recoveredNoticeRef.current = '';
               setCloudStatus('雲端已同步');
             })
-            .catch(() => setCloudStatus('雲端寫入失敗（已存本機）'));
-        }, 450);
+            .catch((err) => {
+              const reason = err && (err.code || err.message) ? String(err.code || err.message).slice(0, 80) : '未知錯誤';
+              dirtyLocalRef.current = true;
+              if (attempt < 5 && pendingSaveRef.current === toSave) {
+                setCloudStatus(`雲端寫入失敗，自動重試中（${reason}）`);
+                saveTimerRef.current = setTimeout(() => attemptSave(attempt + 1), 2000);
+              } else {
+                setCloudStatus(`雲端寫入失敗（已存本機，請勿清除瀏覽器資料）：${reason}`);
+              }
+            });
+        };
+        saveTimerRef.current = setTimeout(() => attemptSave(0), 450);
         return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
-      }, [initialLoaded, cloudWriteEnabled, employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus, lineTemplates]);
+      }, [initialLoaded, cloudWriteEnabled, employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus, lineTemplates, deletedIds]);
+
+      // 刪除自動記錄墓碑：任一紀錄集合少了 id，就把該 id 記入 deletedIds 隨資料同步。
+      useEffect(() => {
+        if (!initialLoaded) return;
+        const current = {};
+        const lists = { customers, appointments, checkouts, daysOff, ledger };
+        COLLECTION_FIELDS.forEach((field) => {
+          current[field] = new Set((lists[field] || []).map((r) => r && r.id).filter(Boolean).map(String));
+        });
+        if (prevIdsRef.current) {
+          const removed = [];
+          COLLECTION_FIELDS.forEach((field) => {
+            prevIdsRef.current[field].forEach((id) => {
+              if (!current[field].has(id)) removed.push(id);
+            });
+          });
+          if (removed.length > 0) {
+            const nowIso = new Date().toISOString();
+            setDeletedIds((prev) => mergeDeletedIds(prev, removed.map((id) => ({ id, deletedAt: nowIso }))));
+          }
+        }
+        prevIdsRef.current = current;
+      }, [initialLoaded, customers, appointments, checkouts, daysOff, ledger]);
 
       useEffect(() => {
         const flushLocal = () => {
@@ -2614,8 +3065,15 @@
           if (!pending) return;
           try { localStorage.setItem(STORAGE_KEY, JSON.stringify(pending)); } catch (_) {}
         };
+        const flushOnHide = () => { if (document.visibilityState === 'hidden') flushLocal(); };
         window.addEventListener('beforeunload', flushLocal);
-        return () => window.removeEventListener('beforeunload', flushLocal);
+        window.addEventListener('pagehide', flushLocal);
+        document.addEventListener('visibilitychange', flushOnHide);
+        return () => {
+          window.removeEventListener('beforeunload', flushLocal);
+          window.removeEventListener('pagehide', flushLocal);
+          document.removeEventListener('visibilitychange', flushOnHide);
+        };
       }, []);
 
       useEffect(() => {
@@ -2664,6 +3122,7 @@
       };
 
       const saveApt = (apt) => {
+        if (apt && apt.date) setSelectedDate(apt.date);
         setAppointments((prev) => {
           const exists = prev.some((a) => a.id === apt.id);
           return exists ? prev.map((a) => (a.id === apt.id ? apt : a)) : [...prev, apt];
@@ -2785,6 +3244,8 @@
           customers,
           setCustomers,
           lineTemplates,
+          appointments,
+          daysOff,
           onClose: () => { setAptModalOpen(false); setEditingApt(null); },
           onSave: saveApt,
           onDelete: (id) => { setAppointments((p) => p.filter((a) => a.id !== id)); setAptModalOpen(false); setEditingApt(null); },
