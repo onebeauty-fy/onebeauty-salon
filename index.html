@@ -342,7 +342,7 @@
         const id = rec.id ? String(rec.id) : '';
         if (id && tombstones.has(id)) return;
         if (!id) {
-          const key = JSON.stringify(rec);
+          const key = stableStringify(rec);
           if (!seenNoId.has(key)) { seenNoId.add(key); noId.push(rec); }
           return;
         }
@@ -384,7 +384,7 @@
         const cloudVal = cloudObj[field];
         if (cloudVal === undefined) { merged[field] = localVal; return; }
         if (localVal === undefined) { merged[field] = cloudVal; return; }
-        if (base && JSON.stringify(localVal) === JSON.stringify(base[field])) { merged[field] = cloudVal; return; }
+        if (base && stableStringify(localVal) === stableStringify(base[field])) { merged[field] = cloudVal; return; }
         merged[field] = o.preferLocalSettings ? localVal : cloudVal;
       });
       return merged;
@@ -569,6 +569,99 @@
       extraStep: 10000,
       extraBonus: 1000,
     };
+
+
+    // ===== Canonical 正規化：所有同步比較的唯一形式 =====
+    // Firestore 回傳的 map 鍵名為字母排序，applyData 重組設定物件時鍵序不同，
+    // 用 JSON.stringify 直接比對永遠不相等，曾造成「寫入→快照→再寫入」無限迴圈。
+    // 之後 save effect / needsSave / merged 比對 / lastSynced 一律用 canonical 形式：
+    // sanitize + 預設值補齊 + 墓碑過濾 + 紀錄依 id 排序 + stable stringify（鍵排序）。
+    function stableStringify(value) {
+      if (value === undefined || typeof value === 'function' || typeof value === 'symbol') return undefined;
+      if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+      if (typeof value === 'number') return JSON.stringify(Number.isFinite(value) ? value : 0);
+      if (value instanceof Date) return JSON.stringify(value.toISOString());
+      if (Array.isArray(value)) {
+        return '[' + value.map((v) => {
+          const part = stableStringify(v);
+          return part === undefined ? 'null' : part;
+        }).join(',') + ']';
+      }
+      if (typeof value === 'object') {
+        const parts = [];
+        Object.keys(value).sort().forEach((k) => {
+          const part = stableStringify(value[k]);
+          if (part !== undefined) parts.push(JSON.stringify(k) + ':' + part);
+        });
+        return '{' + parts.join(',') + '}';
+      }
+      return JSON.stringify(String(value));
+    }
+    const compareById = (a, b) => {
+      const ka = String((a && a.id) || '');
+      const kb = String((b && b.id) || '');
+      if (ka !== kb) return ka < kb ? -1 : 1;
+      const sa = stableStringify(a) || '';
+      const sb = stableStringify(b) || '';
+      return sa < sb ? -1 : (sa > sb ? 1 : 0);
+    };
+    // options.fallback：applyData 的守門語意（employees/categories 空陣列保留現況、
+    // 設定欄位缺失保留現況），讓 canonical(merged) 與實際套用後的 state 一致。
+    // options.keepTombstoned：比對雲端原文時保留已被墓碑刪除的紀錄，
+    // 讓 needsSave 能偵測並寫入清理，而不是永遠留著。
+    function canonicalPayload(raw, options) {
+      const o = options || {};
+      const fallback = isPlainObject(o.fallback) ? o.fallback : null;
+      const d = sanitizeData(raw) || {};
+      const deletedIds = normalizeDeletedIds(d.deletedIds);
+      const tombstones = tombstoneSet(deletedIds);
+      const fallbackField = (field) => {
+        if (!fallback || fallback[field] === undefined) return undefined;
+        const cleaned = sanitizeData({ [field]: fallback[field] });
+        return cleaned ? cleaned[field] : undefined;
+      };
+      const settingDefaults = {
+        promo: DEFAULT_PROMO,
+        storeBonus: DEFAULT_STORE_BONUS,
+        personalBonus: DEFAULT_PERSONAL_BONUS,
+        lineTemplates: DEFAULT_LINE_TEMPLATES,
+      };
+      const out = {};
+      DATA_FIELDS.forEach((field) => {
+        if (field === 'deletedIds') {
+          out[field] = [...deletedIds].sort(compareById);
+          return;
+        }
+        if (settingDefaults[field]) {
+          const baseObj = isPlainObject(d[field]) ? d[field]
+            : (isPlainObject(fallbackField(field)) ? fallbackField(field) : {});
+          out[field] = { ...settingDefaults[field], ...baseObj };
+          if (field === 'personalBonus' && !Array.isArray(out[field].tiers)) {
+            out[field] = { ...out[field], tiers: DEFAULT_PERSONAL_BONUS.tiers };
+          }
+          return;
+        }
+        let v = Array.isArray(d[field]) ? d[field] : null;
+        if (v === null) {
+          const fb = fallbackField(field);
+          v = Array.isArray(fb) ? fb : [];
+        }
+        // 與 applyData 相同的守門：employees/categories 空陣列不蓋掉現況。
+        if ((field === 'employees' || field === 'categories') && v.length === 0) {
+          const fb = fallbackField(field);
+          if (Array.isArray(fb) && fb.length > 0) v = fb;
+        }
+        if (COLLECTION_FIELDS.includes(field)) {
+          if (!o.keepTombstoned) v = v.filter((rec) => !rec.id || !tombstones.has(String(rec.id)));
+          v = [...v].sort(compareById);
+        }
+        out[field] = v;
+      });
+      return out;
+    }
+    function canonicalJson(raw, options) {
+      return stableStringify(canonicalPayload(raw, options));
+    }
 
     const firebaseConfig = {
       apiKey: 'AIzaSyA-eKGwQWtux23KShTusyk3_U5NPcNW5rk',
@@ -2962,17 +3055,31 @@
                   if (r && r.id && !cloudIds.has(String(r.id))) recovered += 1;
                 });
               });
-              const next = applyData(merged, { fromCloud: true }) || merged;
-              const needsSave = dirty || recovered > 0 || cloudNotesNeedCleaning
-                || JSON.stringify(next) !== JSON.stringify(mergePayloads(d, d, { preferLocal: true, preferLocalSettings: true }));
-              if (needsSave) {
-                lastSyncedJsonRef.current = null;
-                if (recovered > 0) recoveredNoticeRef.current = `已找回本機紀錄 ${recovered} 筆，同步中...`;
-                setCloudStatus(recoveredNoticeRef.current || '儲存中...');
-              } else {
-                lastSyncedJsonRef.current = JSON.stringify(next);
+              // 一律用 canonical 形式比較（鍵序/預設值/舊格式差異不算變更），
+              // 否則每次快照都誤判 needsSave，形成寫入迴圈、狀態交叉跳動。
+              const currentPayload = payloadRef.current || {};
+              const mergedCanonJson = canonicalJson(merged, { fallback: currentPayload });
+              const cloudCanonJson = canonicalJson(d, { keepTombstoned: true });
+              const needsSave = recovered > 0 || cloudNotesNeedCleaning
+                || mergedCanonJson !== cloudCanonJson;
+              if (!needsSave && mergedCanonJson === canonicalJson(currentPayload)) {
+                // 雲端與目前狀態完全相同：不 applyData、不觸發儲存，只標記已同步。
+                pendingSaveRef.current = null;
+                dirtyLocalRef.current = false;
+                lastSyncedJsonRef.current = mergedCanonJson;
                 recoveredNoticeRef.current = '';
                 setCloudStatus('雲端已同步');
+              } else {
+                const next = applyData(merged, { fromCloud: true }) || merged;
+                if (needsSave) {
+                  lastSyncedJsonRef.current = null;
+                  if (recovered > 0) recoveredNoticeRef.current = `已找回本機紀錄 ${recovered} 筆，同步中...`;
+                  setCloudStatus(recoveredNoticeRef.current || '儲存中...');
+                } else {
+                  lastSyncedJsonRef.current = canonicalJson(next);
+                  recoveredNoticeRef.current = '';
+                  setCloudStatus('雲端已同步');
+                }
               }
               initialCloudDoneRef.current = true;
               setCloudWriteEnabled(true);
@@ -3000,7 +3107,7 @@
       useEffect(() => {
         if (!initialLoaded) return undefined;
         const payload = buildPayload();
-        const json = JSON.stringify(payload);
+        const json = canonicalJson(payload);
         if (json === lastSyncedJsonRef.current) {
           pendingSaveRef.current = null;
           dirtyLocalRef.current = false;
@@ -3037,7 +3144,12 @@
                 const snap = await tx.get(CLOUD_DOC_REF);
                 const cloud = snap.exists() ? (sanitizeData(snap.data()) || {}) : {};
                 const merged = mergePayloads(toSave, cloud, { preferLocal: true, preferLocalSettings: true, base });
-                tx.set(CLOUD_DOC_REF, cleanForFirestore({ ...merged, _meta: { schemaVersion: 3, updatedAt: new Date().toISOString() } }), { merge: true });
+                const alreadySynced = snap.exists()
+                  && !customersNeedNoteCleaning(cloud.customers)
+                  && canonicalJson(merged, { fallback: toSave }) === canonicalJson(cloud, { keepTombstoned: true });
+                if (!alreadySynced) {
+                  tx.set(CLOUD_DOC_REF, cleanForFirestore({ ...merged, _meta: { schemaVersion: 3, updatedAt: new Date().toISOString() } }), { merge: true });
+                }
                 return merged;
               });
             }
@@ -3052,12 +3164,12 @@
                 return;
               }
               let finalPayload = merged;
-              if (JSON.stringify(merged) !== toSaveJson) {
+              if (canonicalJson(merged, { fallback: toSave }) !== canonicalJson(toSave)) {
                 finalPayload = applyData(merged, { fromCloud: true }) || merged;
               }
               pendingSaveRef.current = null;
               dirtyLocalRef.current = false;
-              lastSyncedJsonRef.current = JSON.stringify(finalPayload);
+              lastSyncedJsonRef.current = canonicalJson(finalPayload);
               recoveredNoticeRef.current = '';
               setCloudStatus('雲端已同步');
             })
