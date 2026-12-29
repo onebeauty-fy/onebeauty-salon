@@ -189,6 +189,19 @@
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     };
     const currentMonthStr = () => todayStr().slice(0, 7);
+    // 休假額度：monthlyDaysOff=每月排休天數、annualLeaveDays=每年特休天數，0/未設定=不限。
+    const leaveQuota = (emp, field) => {
+      const n = Number(emp?.[field] || 0);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    // 計算某人在某期間（periodPrefix 為 'YYYY-MM' 或 'YYYY'）已休天數；kind='off' 排休、'annual' 特休，全店公休不計。
+    function countLeaveDays(daysOff, employeeId, kind, periodPrefix) {
+      return (Array.isArray(daysOff) ? daysOff : []).filter((o) => {
+        if (!o || o.employeeId !== employeeId || typeof o.date !== 'string' || !o.date.startsWith(periodPrefix)) return false;
+        if (o.type === 'store_closed') return false;
+        return kind === 'annual' ? o.type === 'annual' : o.type !== 'annual';
+      }).length;
+    }
     const formatDateLabel = (s) => (s ? s.replace(/-/g, '/') : '');
     const timeToMinutes = (t) => {
       if (!t) return 540;
@@ -261,8 +274,8 @@
     const DEFAULT_CATEGORIES = ['美甲', '美睫', '紋繡', '產品'];
     const DEFAULT_EMPLOYEES = [
       // 僅供全新安裝、尚無雲端/本機資料時登入設定；既有店家的真實人員資料來自雲端，不受此預設影響。
-      { id: 'emp_1', name: '管理者', role: 'admin', password: '0000', color: '#D4A373', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true, includeInPayroll: true },
-      { id: 'emp_2', name: '設計師', role: 'designer', password: '0000', color: '#A3B18A', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true },
+      { id: 'emp_1', name: '管理者', role: 'admin', password: '0000', color: '#D4A373', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 },
+      { id: 'emp_2', name: '設計師', role: 'designer', password: '0000', color: '#A3B18A', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 },
     ];
     const DEFAULT_SERVICES = [
       { id: 'srv_1', category: '美甲', name: '單色凝膠美甲', price: 1200, duration: 90, isProduct: false },
@@ -668,7 +681,21 @@
           ? offs.find((o) => o.date === dateStr && o.type === 'store_closed')
           : offs.find((o) => o.date === dateStr && o.employeeId === currentUser.id);
         const label = markMode === 'store_closed' ? '全店公休' : (markMode === 'annual' ? '特休' : '排休');
-        setPendingToggleOff({ dateStr, exists: Boolean(exists), label });
+        // 超額提醒：新增標記會超過額度時先警告，但仍可確定（老闆可額外核准）；取消標記不警告。
+        let warning = '';
+        if (!exists && markMode !== 'store_closed') {
+          const emp = emps.find((x) => x.id === currentUser.id) || currentUser;
+          if (markMode === 'annual') {
+            const quota = leaveQuota(emp, 'annualLeaveDays');
+            const used = countLeaveDays(offs, currentUser.id, 'annual', dateStr.slice(0, 4));
+            if (quota > 0 && used + 1 > quota) warning = `⚠️ 已超過今年特休額度（已休 ${used} / ${quota} 天），再標記將變成 ${used + 1} 天。仍可確定標記（例如老闆額外核准）。`;
+          } else {
+            const quota = leaveQuota(emp, 'monthlyDaysOff');
+            const used = countLeaveDays(offs, currentUser.id, 'off', dateStr.slice(0, 7));
+            if (quota > 0 && used + 1 > quota) warning = `⚠️ 已超過本月排休額度（已休 ${used} / ${quota} 天），再標記將變成 ${used + 1} 天。仍可確定標記（例如老闆額外核准）。`;
+          }
+        }
+        setPendingToggleOff({ dateStr, exists: Boolean(exists), label, warning });
       };
       const toggleOff = (dateStr) => {
         if (!markEnabled || !currentUser) return;
@@ -760,8 +787,8 @@
         ),
         pendingToggleOff && h(ConfirmModal, {
           title: pendingToggleOff.exists ? `確定取消 ${pendingToggleOff.dateStr} 的${pendingToggleOff.label}？` : `確定將 ${pendingToggleOff.dateStr} 標記為${pendingToggleOff.label}？`,
-          desc: pendingToggleOff.label === '全店公休' ? '全店公休會影響當天所有人員的預約顯示，請確認日期正確。' : '請確認日期與人員正確，避免誤觸改到班表。',
-          confirmText: pendingToggleOff.exists ? '確定取消標記' : '確定標記',
+          desc: pendingToggleOff.warning || (pendingToggleOff.label === '全店公休' ? '全店公休會影響當天所有人員的預約顯示，請確認日期正確。' : '請確認日期與人員正確，避免誤觸改到班表。'),
+          confirmText: pendingToggleOff.exists ? '確定取消標記' : (pendingToggleOff.warning ? '仍確定標記' : '確定標記'),
           confirmClass: 'bg-[#8c6b4f]',
           onCancel: () => setPendingToggleOff(null),
           onConfirm: () => { const d = pendingToggleOff.dateStr; setPendingToggleOff(null); toggleOff(d); },
@@ -1782,7 +1809,7 @@
       );
     }
 
-    function StaffView({ employees, setEmployees, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus, currentUserId }) {
+    function StaffView({ employees, setEmployees, daysOff, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus, currentUserId }) {
       const [newName, setNewName] = useState('');
       const [tierThreshold, setTierThreshold] = useState('');
       const [tierBonus, setTierBonus] = useState('');
@@ -1790,11 +1817,26 @@
       const [pendingDeleteSpecial, setPendingDeleteSpecial] = useState(null);
       const [pendingDeleteTier, setPendingDeleteTier] = useState(null);
       const [specialDraft, setSpecialDraft] = useState(null);
+      const leaveSummary = (e) => {
+        const offUsed = countLeaveDays(daysOff, e.id, 'off', currentMonthStr());
+        const offQuota = leaveQuota(e, 'monthlyDaysOff');
+        const annualUsed = countLeaveDays(daysOff, e.id, 'annual', todayStr().slice(0, 4));
+        const annualQuota = leaveQuota(e, 'annualLeaveDays');
+        const fmt = (label, used, quota) => (quota > 0
+          ? `${label} 已休 ${used} / 額度 ${quota} 天（剩 ${Math.max(0, quota - used)} 天）`
+          : `${label} 已休 ${used} 天（未設定額度）`);
+        return {
+          offText: fmt('本月排休', offUsed, offQuota),
+          offOver: offQuota > 0 && offUsed > offQuota,
+          annualText: fmt('今年特休', annualUsed, annualQuota),
+          annualOver: annualQuota > 0 && annualUsed > annualQuota,
+        };
+      };
 
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex gap-2' },
           h('input', { value: newName, onChange: (e) => setNewName(e.target.value), placeholder: '新增人員姓名', className: 'flex-1 rounded-xl border px-3 py-2' }),
-          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: `emp_${Date.now()}`, name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
+          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: `emp_${Date.now()}`, name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
         ),
         h('div', { className: 'space-y-2.5' },
           employees.map((e) => h('div', { key: e.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2.5' },
@@ -1814,6 +1856,15 @@
               h('label', { className: 'flex items-center gap-1 ml-1 cursor-pointer' }, h('input', { type: 'checkbox', checked: e.showInCalendar !== false, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, showInCalendar: ev.target.checked } : x))) }), '出現在預約表'),
               h('label', { className: 'flex items-center gap-1 ml-1 cursor-pointer' }, h('input', { type: 'checkbox', checked: e.includeInPayroll !== false, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, includeInPayroll: ev.target.checked } : x))) }), '計入業績薪酬'),
               employees.length > 1 && e.id !== currentUserId && !(e.role === 'admin' && employees.filter((x) => x.role === 'admin').length <= 1) && h('button', { type: 'button', onClick: () => setPendingDeleteEmp(e), className: 'ml-auto text-red-500' }, '刪除')
+            ),
+            h('div', { className: 'pt-2 border-t border-[#f0e8de] flex flex-wrap items-center gap-2' },
+              h('span', { className: 'text-[#9c826b]' }, '每月排休天數'),
+              h('input', { type: 'number', min: 0, step: 0.5, value: e.monthlyDaysOff || 0, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, monthlyDaysOff: Math.max(0, Number(ev.target.value || 0)) } : x))), className: 'w-16 rounded-lg border px-2 py-1' }),
+              h('span', { className: 'text-[#9c826b]' }, '每年特休天數'),
+              h('input', { type: 'number', min: 0, step: 0.5, value: e.annualLeaveDays || 0, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, annualLeaveDays: Math.max(0, Number(ev.target.value || 0)) } : x))), className: 'w-16 rounded-lg border px-2 py-1' }),
+              h('span', { className: 'text-[#9c826b]' }, '天（0 = 未設定/不限）'),
+              h('span', { className: leaveSummary(e).offOver ? 'text-red-600 font-black' : 'text-[#6e5540]' }, leaveSummary(e).offText),
+              h('span', { className: leaveSummary(e).annualOver ? 'text-red-600 font-black' : 'text-[#6e5540]' }, leaveSummary(e).annualText)
             ),
             h('div', { className: 'pt-2 border-t border-[#f0e8de] flex flex-wrap items-center gap-2' },
               h('span', { className: 'text-[#9c826b]' }, '特殊項目抽成：'),
@@ -2572,7 +2623,7 @@
                 activeTab === 'payroll' && isAdmin && h(PayrollView, { employees, checkouts, promo, storeBonus, personalBonus }),
                 activeTab === 'myPerformance' && h(MyPerformanceView, { currentUser, checkouts, promo, storeBonus, personalBonus }),
                 activeTab === 'reports' && isAdmin && h(ReportsView, { checkouts }),
-                activeTab === 'staff' && isAdmin && h(StaffView, { employees, setEmployees, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus, currentUserId: currentUser.id }),
+                activeTab === 'staff' && isAdmin && h(StaffView, { employees, setEmployees, daysOff, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus, currentUserId: currentUser.id }),
                 activeTab === 'settings' && isAdmin && h(SettingsView, { services, setServices, categories, setCategories, topupPlans, setTopupPlans, lineTemplates, setLineTemplates, customers, setCustomers, checkouts, employees, onExportData: exportData, onImportData: importData })
               )
             )
