@@ -209,6 +209,14 @@
       const n = Number(v);
       return Number.isFinite(n) ? n : (fallback || 0);
     };
+    // 操作時間區分「未設定」與「明確 0」：缺失/null/空白/非數字預設 60 分，
+    // 明確存入的 0 保留 0（不計時）；其餘四捨五入並夾在 0–720。
+    const normalizeDuration = (v) => {
+      if (v === undefined || v === null || v === '' || typeof v === 'boolean') return 60;
+      const n = Number(v);
+      if (!Number.isFinite(n)) return 60;
+      return Math.min(720, Math.max(0, Math.round(n)));
+    };
     function sanitizeItems(items) {
       if (!Array.isArray(items)) return [];
       return items.filter(isPlainObject).map((it) => {
@@ -247,8 +255,7 @@
       } else if (field === 'services') {
         r.name = strField(r.name); r.category = strField(r.category) || '未分類';
         r.price = Math.max(0, numField(r.price));
-        const dur = Math.round(numField(r.duration, 60));
-        r.duration = dur >= 1 ? Math.min(dur, 720) : 60;
+        r.duration = normalizeDuration(r.duration);
         r.isProduct = Boolean(r.isProduct);
       } else if (field === 'customers') {
         r.name = strField(r.name); r.phone = strField(r.phone);
@@ -853,10 +860,9 @@
       const name = it?.serviceName || '';
       return itemQty(it) > 1 ? `${name} ×${itemQty(it)}` : name;
     }
-    // 服務操作時間（分鐘）：設定頁可改；舊服務無 duration 或為 0 時以 60 分計。
+    // 服務操作時間（分鐘）：設定頁可改；未設定（缺失/null/非數字）以 60 分計，明確設 0 則不計時。
     function serviceDurationMinutes(srv) {
-      const d = Math.round(Number(srv?.duration));
-      return Number.isFinite(d) && d >= 1 ? Math.min(d, 720) : 60;
+      return normalizeDuration(srv?.duration);
     }
     // 預估總時長＝各項目操作時間 × 數量加總；產品不計時；查不到的自訂項目以 60 分計。
     function estimateItemsMinutes(items, services) {
@@ -1766,8 +1772,10 @@
       // 結束時間自動計算：只在改項目（服務/數量）、新增/刪除項目、改開始時間時重算；
       // 手動改結束時間後不會被覆寫，直到下一次動項目或開始時間才重新計算。
       const recalcEndTime = (nextItems, nextStart) => {
+        if (!Array.isArray(nextItems) || nextItems.length === 0) return;
         const total = estimateItemsMinutes(nextItems, services);
-        if (total > 0) setEndTime(calcEndTime(nextStart || startTime, total).endTime);
+        // 全部項目操作時間皆為 0 時結束時間＝開始時間。
+        setEndTime(calcEndTime(nextStart || startTime, total).endTime);
       };
       const updateItem = (idx, patch) => {
         const next = items.map((it, i) => (i === idx ? applyItemPatch(it, patch) : it));
@@ -1833,7 +1841,7 @@
       const validate = () => {
         if (!customerName.trim()) return '請先輸入顧客姓名再儲存預約';
         if (!date) return '請選擇預約日期';
-        if (!startTime || !endTime || timeToMinutes(endTime) <= timeToMinutes(startTime)) return '結束時間必須晚於開始時間';
+        if (!startTime || !endTime || timeToMinutes(endTime) < timeToMinutes(startTime)) return '結束時間不可早於開始時間';
         if (items.length === 0) return '請至少保留一個預約項目';
         if (items.some((i) => !i.serviceName || !i.designerId)) return '每個項目都要選擇服務與設計師';
         if (items.some((i) => !Number.isFinite(Number(i.price)) || Number(i.price) < 0)) return '項目金額不能是負數';
@@ -1909,7 +1917,7 @@
                 h('select', { value: endTime, title: '結束時間（可手動調整）', onChange: (e) => setEndTime(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }, endTimeOptions.map((t) => h('option', { key: t, value: t }, t)))
               ),
               h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' },
-                estimatedMinutes > 0
+                items.length > 0
                   ? `預估總時長 ${formatDurationLabel(estimatedMinutes)}，結束時間會依項目操作時間自動帶入；結束時間可手動調整，之後再改項目或開始時間才會重新計算。`
                   : '結束時間可手動調整；選了服務項目後會依操作時間自動帶入。',
                 endCapped && h('span', { className: 'text-red-600 font-black' }, ' 預估結束超過 22:00，已先帶入 22:00，請確認開始時間或手動調整。')
@@ -2978,7 +2986,7 @@
 
       const addSrv = () => {
         if (!name.trim() || Number(price || 0) < 0 || !Number.isFinite(Number(price || 0))) return;
-        setServices((prev) => [...prev, { id: newId('srv'), category, name: name.trim(), price: Math.max(0, Number(price || 0)), duration: serviceDurationMinutes({ duration: Number(duration) }), isProduct: category === '產品' }]);
+        setServices((prev) => [...prev, { id: newId('srv'), category, name: name.trim(), price: Math.max(0, Number(price || 0)), duration: serviceDurationMinutes({ duration }), isProduct: category === '產品' }]);
         setExpandedCats((prev) => ({ ...prev, [category]: true }));
         setName(''); setPrice(''); setDuration('60');
       };
@@ -3000,7 +3008,7 @@
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
           h('div', { className: 'font-black text-sm' }, '服務項目與產品管理'),
-          h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, '每個服務可設定操作時間（分鐘），新增預約選項目時結束時間會自動依操作時間加總帶入，也可再手動調整。產品不計入預估時間；沒設定過的項目以 60 分鐘計算。'),
+          h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, '每個服務可設定操作時間（分鐘），新增預約選項目時結束時間會自動依操作時間加總帶入，也可再手動調整。產品不計入預估時間；沒設定過的項目以 60 分鐘計算，設 0 分鐘則不計時。'),
           h('div', { className: 'p-3 rounded-xl bg-[#fcfaf7] border border-[#e6dcd0] space-y-2' },
             h('div', { className: 'text-[#6e5540]' }, '自訂分類（可拖曳 ⋮⋮ 或用 ◀ ▶ 排序，新增後可於下方項目選擇）'),
             h('div', { className: 'flex flex-wrap gap-1.5 items-center' },
@@ -3053,7 +3061,7 @@
             h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: '項目名稱', className: 'flex-1 min-w-[120px] rounded-xl border px-3 py-2' }),
             h('input', { type: 'number', value: price, onChange: (e) => setPrice(e.target.value), placeholder: '價格', className: 'w-24 rounded-xl border px-3 py-2' }),
             h('label', { className: 'flex items-center gap-1 text-[#6e5540]' },
-              h('input', { type: 'number', min: 1, max: 720, step: 5, inputMode: 'numeric', value: duration, onChange: (e) => setDuration(e.target.value), placeholder: '分鐘', title: '操作時間（分鐘）', className: 'w-20 rounded-xl border px-3 py-2 text-right' }),
+              h('input', { type: 'number', min: 0, max: 720, step: 5, inputMode: 'numeric', value: duration, onChange: (e) => setDuration(e.target.value), placeholder: '分鐘', title: '操作時間（分鐘），0 為不計時', className: 'w-20 rounded-xl border px-3 py-2 text-right' }),
               '分鐘'
             ),
             h('button', { type: 'button', onClick: addSrv, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增')
@@ -3084,11 +3092,13 @@
                           : h('label', { className: 'flex items-center gap-1 text-[#6e5540]', title: '操作時間（分鐘），離開欄位後儲存' },
                               h('input', {
                                 key: `${s.id}-${serviceDurationMinutes(s)}`,
-                                type: 'number', min: 1, max: 720, step: 5, inputMode: 'numeric',
+                                type: 'number', min: 0, max: 720, step: 5, inputMode: 'numeric',
                                 defaultValue: serviceDurationMinutes(s),
                                 onBlur: (e) => {
+                                  // 清空還原原值避免誤觸；明確輸入 0 可儲存（不計時）。
+                                  if (String(e.target.value).trim() === '') { e.target.value = serviceDurationMinutes(s); return; }
                                   const val = Math.round(Number(e.target.value));
-                                  if (!Number.isFinite(val) || val < 1) { e.target.value = serviceDurationMinutes(s); return; }
+                                  if (!Number.isFinite(val) || val < 0) { e.target.value = serviceDurationMinutes(s); return; }
                                   const clamped = Math.min(val, 720);
                                   e.target.value = clamped;
                                   if (clamped !== serviceDurationMinutes(s)) {
