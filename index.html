@@ -1139,7 +1139,84 @@
       );
     }
 
-    function PersonalCalendarView({ date, setDate, employees, appointments, daysOff, onEdit }) {
+    // 店務詳細視窗：所有登入者可看全文；只有管理員可編輯/刪除（程式層守門）。
+    function StoreTaskDetailModal({ task, currentUser, setDaysOff, onClose }) {
+      const isAdmin = currentUser?.role === 'admin';
+      const [editing, setEditing] = useState(false);
+      const [draft, setDraft] = useState(task?.note || '');
+      const [pendingDelete, setPendingDelete] = useState(false);
+      if (!task) return null;
+      const saveEdit = () => {
+        if (!isAdmin || typeof setDaysOff !== 'function') return;
+        const note = String(draft || '').trim();
+        if (!note) return;
+        setDaysOff((prev) => prev.map((o) => (o.id === task.id && o.type === 'store_task' ? { ...o, note, updatedAt: new Date().toISOString() } : o)));
+        setEditing(false);
+      };
+      const doDelete = () => {
+        if (!isAdmin || typeof setDaysOff !== 'function') return;
+        setDaysOff((prev) => prev.filter((o) => o.id !== task.id));
+        setPendingDelete(false);
+        onClose();
+      };
+      return h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4', onClick: onClose },
+        h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 text-xs font-bold border border-[#e6dcd0]', onClick: (e) => e.stopPropagation() },
+          h('div', { className: 'font-black text-sm text-violet-700' }, `店務 — ${formatDateLabel(task.date)}`),
+          editing
+            ? h('textarea', {
+                value: draft,
+                autoFocus: true,
+                rows: 5,
+                placeholder: '例：盤點、廠商來訪、課程',
+                onChange: (e) => setDraft(e.target.value),
+                className: 'w-full rounded-xl border border-[#e0d5c8] px-3 py-2 font-bold',
+              })
+            : h('div', { className: 'max-h-[50vh] overflow-y-auto whitespace-pre-wrap break-words leading-relaxed text-[#4e3827] bg-violet-50 border border-violet-100 rounded-xl px-3 py-2' }, task.note || ''),
+          editing && !String(draft || '').trim() && h('div', { className: 'text-[#9c826b]' }, '請填寫店務備註後再儲存。'),
+          h('div', { className: 'flex gap-2' },
+            isAdmin && !editing && h('button', { type: 'button', onClick: () => { setDraft(task.note || ''); setEditing(true); }, className: 'px-3 py-2 rounded-xl bg-violet-600 text-white font-black' }, '編輯'),
+            isAdmin && h('button', { type: 'button', onClick: () => setPendingDelete(true), className: 'px-3 py-2 rounded-xl bg-red-50 text-red-600 border border-red-200 font-black' }, '刪除'),
+            editing
+              ? h('button', { type: 'button', onClick: () => setEditing(false), className: 'flex-1 py-2 rounded-xl border border-[#e0d5c8] bg-white font-black' }, '取消編輯')
+              : h('button', { type: 'button', onClick: onClose, className: 'flex-1 py-2 rounded-xl border border-[#e0d5c8] bg-white font-black' }, '關閉'),
+            editing && h('button', {
+              type: 'button',
+              onClick: saveEdit,
+              disabled: !String(draft || '').trim(),
+              className: 'flex-1 py-2 rounded-xl bg-violet-600 text-white font-black disabled:opacity-40',
+            }, '儲存店務')
+          )
+        ),
+        pendingDelete && h(ConfirmModal, {
+          title: `確定刪除 ${task.date} 的店務「${task.note || ''}」？`,
+          desc: '刪除後月曆與當日畫面都不會再顯示這筆店務備註。',
+          confirmText: '確定刪除',
+          confirmClass: 'bg-red-500',
+          onCancel: () => setPendingDelete(false),
+          onConfirm: doDelete,
+        })
+      );
+    }
+
+    // 當日店務橫幅（個人行事曆/當日預約共用）：點任一筆開啟詳細全文。
+    function StoreTaskBanner({ tasks, currentUser, setDaysOff }) {
+      const [viewingId, setViewingId] = useState(null);
+      const list = Array.isArray(tasks) ? tasks : [];
+      if (list.length === 0) return null;
+      const viewing = list.find((t) => t.id === viewingId) || null;
+      return h('div', { className: 'p-2.5 rounded-xl bg-violet-50 border border-violet-200 text-violet-700 text-xs font-black space-y-0.5' },
+        list.map((t) => h('button', {
+          key: t.id,
+          type: 'button',
+          onClick: (e) => { e.stopPropagation(); setViewingId(t.id); },
+          className: 'block w-full text-left truncate',
+          title: `店務：${t.note || ''}`,
+        }, `店務：${t.note || ''}`)),
+        viewing && h(StoreTaskDetailModal, { task: viewing, currentUser, setDaysOff, onClose: () => setViewingId(null) })
+      );
+    }
+
+    function PersonalCalendarView({ date, setDate, employees, appointments, daysOff, currentUser, setDaysOff, onEdit }) {
       const emps = Array.isArray(employees) ? employees : [];
       const apts = Array.isArray(appointments) ? appointments : [];
       const offs = Array.isArray(daysOff) ? daysOff : [];
@@ -1157,9 +1234,7 @@
           h('input', { type: 'date', value: date, onChange: (e) => { if (e.target.value) setDate(e.target.value); }, className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 text-xs font-bold' })
         ),
         isStoreClosed && h('div', { className: 'p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-xs font-black text-center' }, '今日全店公休'),
-        storeTasks.length > 0 && h('div', { className: 'p-2.5 rounded-xl bg-violet-50 border border-violet-200 text-violet-700 text-xs font-black space-y-0.5' },
-          storeTasks.map((t) => h('div', { key: t.id }, `店務：${t.note || ''}`))
-        ),
+        h(StoreTaskBanner, { tasks: storeTasks, currentUser, setDaysOff }),
         h('div', { className: 'bg-white rounded-2xl border border-[#e6dcd0] overflow-x-auto' },
           h('div', { className: 'min-w-[540px]' },
             h('div', { className: 'flex border-b border-[#e6dcd0] bg-[#faf6f0]' },
@@ -1237,7 +1312,7 @@
       const [pendingToggleOff, setPendingToggleOff] = useState(null);
       const [markEmployeeId, setMarkEmployeeId] = useState(currentUser?.id || '');
       const [taskModal, setTaskModal] = useState(null);
-      const [pendingDeleteTask, setPendingDeleteTask] = useState(null);
+      const [viewingTaskId, setViewingTaskId] = useState(null);
       const emps = Array.isArray(employees) ? employees : [];
       const allEmps = Array.isArray(allEmployees) && allEmployees.length > 0 ? allEmployees : emps;
       const isAdmin = currentUser?.role === 'admin';
@@ -1368,7 +1443,7 @@
                 }),
                 dayTasks.map((t) => h('div', {
                   key: t.id,
-                  onClick: (e) => { e.stopPropagation(); setSelectedDate(dateStr); if (isAdmin) setTaskModal({ dateStr, id: t.id, note: t.note || '' }); },
+                  onClick: (e) => { e.stopPropagation(); setSelectedDate(dateStr); setViewingTaskId(t.id); },
                   className: 'text-[10px] font-bold text-violet-700 bg-violet-50 rounded px-1 mt-0.5 truncate',
                   title: `店務：${t.note || ''}`,
                 }, `店務：${t.note || ''}`)),
@@ -1441,11 +1516,6 @@
             }),
             !String(taskModal.note || '').trim() && h('div', { className: 'text-[#9c826b]' }, '請填寫店務備註後再儲存；同一天可以新增多筆店務。'),
             h('div', { className: 'flex gap-2' },
-              taskModal.id && h('button', {
-                type: 'button',
-                onClick: () => { setPendingDeleteTask(taskModal); setTaskModal(null); },
-                className: 'px-3 py-2 rounded-xl bg-red-50 text-red-600 border border-red-200 font-black',
-              }, '刪除'),
               h('button', { type: 'button', onClick: () => setTaskModal(null), className: 'flex-1 py-2 rounded-xl border border-[#e0d5c8] bg-white font-black' }, '取消'),
               h('button', {
                 type: 'button',
@@ -1456,22 +1526,16 @@
             )
           )
         ),
-        pendingDeleteTask && h(ConfirmModal, {
-          title: `確定刪除 ${pendingDeleteTask.dateStr} 的店務「${pendingDeleteTask.note || ''}」？`,
-          desc: '刪除後月曆與當日畫面都不會再顯示這筆店務備註。',
-          confirmText: '確定刪除',
-          confirmClass: 'bg-red-500',
-          onCancel: () => setPendingDeleteTask(null),
-          onConfirm: () => {
-            const id = pendingDeleteTask.id;
-            setPendingDeleteTask(null);
-            if (isAdmin && id) setDaysOff((prev) => prev.filter((o) => o.id !== id));
-          },
-        })
+        viewingTaskId && (() => {
+          const viewingTask = offs.find((o) => o.id === viewingTaskId && o.type === 'store_task');
+          return viewingTask
+            ? h(StoreTaskDetailModal, { task: viewingTask, currentUser, setDaysOff, onClose: () => setViewingTaskId(null) })
+            : null;
+        })()
       );
     }
 
-    function DailyView({ date, setDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, onEdit, onCheckout }) {
+    function DailyView({ date, setDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, currentUser, setDaysOff, onEdit, onCheckout }) {
       const [viewingCustomerName, setViewingCustomerName] = useState(null);
       const [copiedId, setCopiedId] = useState(null);
       const emps = Array.isArray(employees) ? employees : [];
@@ -1499,9 +1563,7 @@
           h('span', { className: 'font-black text-sm' }, `${formatDateLabel(date)}（共 ${dayApts.length} 筆）`),
           h('input', { type: 'date', value: date, onChange: (e) => { if (e.target.value) setDate(e.target.value); }, className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 text-xs font-bold' })
         ),
-        storeTasks.length > 0 && h('div', { className: 'p-2.5 rounded-xl bg-violet-50 border border-violet-200 text-violet-700 text-xs font-black space-y-0.5' },
-          storeTasks.map((t) => h('div', { key: t.id }, `店務：${t.note || ''}`))
-        ),
+        h(StoreTaskBanner, { tasks: storeTasks, currentUser, setDaysOff }),
         dayApts.length === 0
           ? h('div', { className: 'bg-white rounded-2xl p-8 text-center text-xs font-bold text-[#9c826b] border border-[#e6dcd0]' }, '本日尚無預約紀錄')
           : dayApts.map((a) => {
@@ -3648,9 +3710,9 @@
             ),
             h('div', { className: 'p-3 md:p-5 flex-1 overflow-y-auto' },
               h(ErrorBoundary, { key: activeTab },
-                activeTab === 'calendar' && h(PersonalCalendarView, { date: selectedDate, setDate: setSelectedDate, employees: visibleEmployees, appointments, daysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
+                activeTab === 'calendar' && h(PersonalCalendarView, { date: selectedDate, setDate: setSelectedDate, employees: visibleEmployees, appointments, daysOff, currentUser, setDaysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
                 activeTab === 'month' && h(MonthCalendarView, { key: currentUser.id, selectedDate, setSelectedDate, employees: visibleEmployees, allEmployees: employees, appointments, daysOff, setDaysOff, currentUser, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
-                activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); }, onCheckout: (a) => { setCheckoutApt(a); setActiveTab('checkout'); } }),
+                activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, currentUser, setDaysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); }, onCheckout: (a) => { setCheckoutApt(a); setActiveTab('checkout'); } }),
                 activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, lineTemplates, isAdmin, onDone: () => {} }),
                 activeTab === 'customers' && h(CustomersView, { customers, setCustomers, checkouts, employees }),
                 activeTab === 'wallet' && h(WalletView, { customers, setCustomers, topupPlans, setTopupPlans, isAdmin }),
