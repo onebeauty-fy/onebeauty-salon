@@ -267,7 +267,9 @@
         const pay = isPlainObject(r.payments) ? r.payments : {};
         r.payments = { cash: numField(pay.cash), linePay: numField(pay.linePay), jko: numField(pay.jko), transfer: numField(pay.transfer), wallet: numField(pay.wallet) };
       } else if (field === 'daysOff') {
-        r.date = strField(r.date); r.employeeId = strField(r.employeeId); r.type = strField(r.type) || 'off';
+        r.date = strField(r.date); r.employeeId = strField(r.employeeId);
+        r.type = ['off', 'annual', 'store_closed', 'store_task'].includes(strField(r.type)) ? strField(r.type) : 'off';
+        r.note = strField(r.note);
       } else if (field === 'ledger') {
         r.date = strField(r.date); r.category = strField(r.category); r.notes = strField(r.notes);
         r.type = r.type === 'income' ? 'income' : 'expense'; r.amount = numField(r.amount);
@@ -523,7 +525,7 @@
     function countLeaveDays(daysOff, employeeId, kind, periodPrefix) {
       return (Array.isArray(daysOff) ? daysOff : []).filter((o) => {
         if (!o || o.employeeId !== employeeId || typeof o.date !== 'string' || !o.date.startsWith(periodPrefix)) return false;
-        if (o.type === 'store_closed') return false;
+        if (o.type === 'store_closed' || o.type === 'store_task') return false;
         return kind === 'annual' ? o.type === 'annual' : o.type !== 'annual';
       }).length;
     }
@@ -1142,6 +1144,7 @@
       const apts = Array.isArray(appointments) ? appointments : [];
       const offs = Array.isArray(daysOff) ? daysOff : [];
       const isStoreClosed = offs.some((d) => d.date === date && d.type === 'store_closed');
+      const storeTasks = offs.filter((d) => d.date === date && d.type === 'store_task');
       const dayApts = apts.filter((a) => a.date === date);
       const hours = [];
       for (let i = 9; i <= 22; i += 1) hours.push(i);
@@ -1154,12 +1157,15 @@
           h('input', { type: 'date', value: date, onChange: (e) => { if (e.target.value) setDate(e.target.value); }, className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 text-xs font-bold' })
         ),
         isStoreClosed && h('div', { className: 'p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-xs font-black text-center' }, '今日全店公休'),
+        storeTasks.length > 0 && h('div', { className: 'p-2.5 rounded-xl bg-violet-50 border border-violet-200 text-violet-700 text-xs font-black space-y-0.5' },
+          storeTasks.map((t) => h('div', { key: t.id }, `店務：${t.note || ''}`))
+        ),
         h('div', { className: 'bg-white rounded-2xl border border-[#e6dcd0] overflow-x-auto' },
           h('div', { className: 'min-w-[540px]' },
             h('div', { className: 'flex border-b border-[#e6dcd0] bg-[#faf6f0]' },
               h('div', { className: 'w-16 shrink-0 p-2 text-[11px] font-bold text-center text-[#9c826b]' }, '時間'),
               emps.map((e) => {
-                const off = offs.find((d) => d.date === date && d.employeeId === e.id);
+                const off = offs.find((d) => d.date === date && d.employeeId === e.id && (d.type === 'off' || d.type === 'annual'));
                 return h('div', { key: e.id, className: 'flex-1 p-2 text-center border-l border-[#f0e8de] text-xs font-black' },
                   h('span', { className: 'inline-block w-2.5 h-2.5 rounded-full mr-1.5', style: { backgroundColor: e.color || '#D4A373' } }),
                   e.name,
@@ -1224,12 +1230,19 @@
       );
     }
 
-    function MonthCalendarView({ selectedDate, setSelectedDate, employees, appointments, daysOff, setDaysOff, currentUser, onEdit }) {
+    function MonthCalendarView({ selectedDate, setSelectedDate, employees, allEmployees, appointments, daysOff, setDaysOff, currentUser, onEdit }) {
       const [month, setMonth] = useState((selectedDate || todayStr()).slice(0, 7));
       const [markEnabled, setMarkEnabled] = useState(false);
       const [markMode, setMarkMode] = useState('off');
       const [pendingToggleOff, setPendingToggleOff] = useState(null);
+      const [markEmployeeId, setMarkEmployeeId] = useState(currentUser?.id || '');
+      const [taskModal, setTaskModal] = useState(null);
+      const [pendingDeleteTask, setPendingDeleteTask] = useState(null);
       const emps = Array.isArray(employees) ? employees : [];
+      const allEmps = Array.isArray(allEmployees) && allEmployees.length > 0 ? allEmployees : emps;
+      const isAdmin = currentUser?.role === 'admin';
+      // 管理員可標所有人（預設自己）；設計師只能標自己。
+      const targetEmp = isAdmin ? (allEmps.find((e) => e.id === markEmployeeId) || currentUser) : currentUser;
       const apts = Array.isArray(appointments) ? appointments : [];
       const offs = Array.isArray(daysOff) ? daysOff : [];
       const [y, m] = month.split('-').map(Number);
@@ -1241,41 +1254,71 @@
 
       const requestToggleOff = (dateStr) => {
         if (!markEnabled || !currentUser) return;
-        if (markMode === 'store_closed' && currentUser.role !== 'admin') return;
+        if (markMode === 'store_task') {
+          if (!isAdmin) return;
+          setTaskModal({ dateStr, id: null, note: '' });
+          return;
+        }
+        if (markMode === 'store_closed' && !isAdmin) return;
         const exists = markMode === 'store_closed'
           ? offs.find((o) => o.date === dateStr && o.type === 'store_closed')
-          : offs.find((o) => o.date === dateStr && o.employeeId === currentUser.id);
+          : offs.find((o) => o.date === dateStr && o.employeeId === targetEmp.id && (o.type === 'off' || o.type === 'annual'));
         const label = markMode === 'store_closed' ? '全店公休' : (markMode === 'annual' ? '特休' : '排休');
-        // 超額提醒：新增標記會超過額度時先警告，但仍可確定（老闆可額外核准）；取消標記不警告。
+        // 同人同日已有另一種休假再標：切換類型；同類型再點才是取消。
+        const action = !exists ? 'add' : (markMode === 'store_closed' || exists.type === markMode ? 'cancel' : 'switch');
+        // 超額提醒：新增或切換進該類型會超過被標人員額度時先警告，但仍可確定；取消不警告。
         let warning = '';
-        if (!exists && markMode !== 'store_closed') {
-          const emp = emps.find((x) => x.id === currentUser.id) || currentUser;
+        if (action !== 'cancel' && markMode !== 'store_closed') {
+          const emp = allEmps.find((x) => x.id === targetEmp.id) || targetEmp;
           if (markMode === 'annual') {
             const quota = leaveQuota(emp, 'annualLeaveDays');
-            const used = countLeaveDays(offs, currentUser.id, 'annual', dateStr.slice(0, 4));
-            if (quota > 0 && used + 1 > quota) warning = `⚠️ 已超過今年特休額度（已休 ${used} / ${quota} 天），再標記將變成 ${used + 1} 天。仍可確定標記（例如老闆額外核准）。`;
+            const used = countLeaveDays(offs, targetEmp.id, 'annual', dateStr.slice(0, 4));
+            if (quota > 0 && used + 1 > quota) warning = `⚠️ ${emp.name || ''} 已超過今年特休額度（已休 ${used} / ${quota} 天），再標記將變成 ${used + 1} 天。仍可確定標記（例如老闆額外核准）。`;
           } else {
             const quota = leaveQuota(emp, 'monthlyDaysOff');
-            const used = countLeaveDays(offs, currentUser.id, 'off', dateStr.slice(0, 7));
-            if (quota > 0 && used + 1 > quota) warning = `⚠️ 已超過本月排休額度（已休 ${used} / ${quota} 天），再標記將變成 ${used + 1} 天。仍可確定標記（例如老闆額外核准）。`;
+            const used = countLeaveDays(offs, targetEmp.id, 'off', dateStr.slice(0, 7));
+            if (quota > 0 && used + 1 > quota) warning = `⚠️ ${emp.name || ''} 已超過本月排休額度（已休 ${used} / ${quota} 天），再標記將變成 ${used + 1} 天。仍可確定標記（例如老闆額外核准）。`;
           }
         }
-        setPendingToggleOff({ dateStr, exists: Boolean(exists), label, warning });
+        setPendingToggleOff({
+          dateStr, mode: markMode, action, label, warning,
+          employeeId: targetEmp.id, employeeName: targetEmp.name || '',
+          fromLabel: exists && action === 'switch' ? (exists.type === 'annual' ? '特休' : '排休') : '',
+        });
       };
-      const toggleOff = (dateStr) => {
-        if (!markEnabled || !currentUser) return;
-        if (markMode === 'store_closed') {
-          if (currentUser.role !== 'admin') return;
+      const toggleOff = (pending) => {
+        if (!pending || !currentUser) return;
+        const { dateStr, mode, action, employeeId } = pending;
+        if (mode === 'store_closed') {
+          if (!isAdmin) return;
           setDaysOff((prev) => {
             const exists = prev.find((o) => o.date === dateStr && o.type === 'store_closed');
-            return exists ? prev.filter((o) => o.id !== exists.id) : [...prev, { id: newId('off'), date: dateStr, type: 'store_closed', updatedAt: new Date().toISOString() }];
+            return exists ? prev.filter((o) => o.id !== exists.id) : [...prev, { id: newId('off'), date: dateStr, type: 'store_closed', note: '', updatedAt: new Date().toISOString() }];
           });
-        } else {
-          setDaysOff((prev) => {
-            const exists = prev.find((o) => o.date === dateStr && o.employeeId === currentUser.id);
-            return exists ? prev.filter((o) => o.id !== exists.id) : [...prev, { id: newId('off'), date: dateStr, employeeId: currentUser.id, type: markMode, updatedAt: new Date().toISOString() }];
-          });
+          return;
         }
+        // 設計師只能改自己的標記（就算狀態被竄改也擋下）。
+        if (!isAdmin && employeeId !== currentUser.id) return;
+        setDaysOff((prev) => {
+          const exists = prev.find((o) => o.date === dateStr && o.employeeId === employeeId && (o.type === 'off' || o.type === 'annual'));
+          if (action === 'cancel') return exists ? prev.filter((o) => o.id !== exists.id) : prev;
+          if (action === 'switch' && exists) {
+            return prev.map((o) => (o.id === exists.id ? { ...o, type: mode, updatedAt: new Date().toISOString() } : o));
+          }
+          if (exists) return prev;
+          return [...prev, { id: newId('off'), date: dateStr, employeeId, type: mode, note: '', updatedAt: new Date().toISOString() }];
+        });
+      };
+      const saveTask = () => {
+        if (!taskModal || !isAdmin) return;
+        const note = String(taskModal.note || '').trim();
+        if (!note) return;
+        if (taskModal.id) {
+          setDaysOff((prev) => prev.map((o) => (o.id === taskModal.id && o.type === 'store_task' ? { ...o, note, updatedAt: new Date().toISOString() } : o)));
+        } else {
+          setDaysOff((prev) => [...prev, { id: newId('task'), date: taskModal.dateStr, type: 'store_task', note, updatedAt: new Date().toISOString() }]);
+        }
+        setTaskModal(null);
       };
 
       return h('div', { className: 'space-y-3' },
@@ -1288,7 +1331,14 @@
             ),
             markEnabled && h('button', { type: 'button', onClick: () => setMarkMode('off'), className: `px-2 py-1 rounded-lg ${markMode === 'off' ? 'bg-orange-500 text-white' : 'bg-[#faf6f0]'}` }, '排休'),
             markEnabled && h('button', { type: 'button', onClick: () => setMarkMode('annual'), className: `px-2 py-1 rounded-lg ${markMode === 'annual' ? 'bg-blue-500 text-white' : 'bg-[#faf6f0]'}` }, '特休'),
-            markEnabled && currentUser?.role === 'admin' && h('button', { type: 'button', onClick: () => setMarkMode('store_closed'), className: `px-2 py-1 rounded-lg ${markMode === 'store_closed' ? 'bg-red-500 text-white' : 'bg-[#faf6f0]'}` }, '全店公休')
+            markEnabled && isAdmin && (markMode === 'off' || markMode === 'annual') && h('select', {
+              value: targetEmp?.id || '',
+              onChange: (e) => setMarkEmployeeId(e.target.value),
+              className: 'rounded-lg border border-[#e0d5c8] px-2 py-1 font-bold bg-white',
+              title: '選擇要標記的人員',
+            }, allEmps.map((e) => h('option', { key: e.id, value: e.id }, e.name))),
+            markEnabled && isAdmin && h('button', { type: 'button', onClick: () => setMarkMode('store_closed'), className: `px-2 py-1 rounded-lg ${markMode === 'store_closed' ? 'bg-red-500 text-white' : 'bg-[#faf6f0]'}` }, '全店公休'),
+            markEnabled && isAdmin && h('button', { type: 'button', onClick: () => setMarkMode('store_task'), className: `px-2 py-1 rounded-lg ${markMode === 'store_task' ? 'bg-violet-500 text-white' : 'bg-[#faf6f0]'}` }, '店務')
           )
         ),
         h('div', { className: 'bg-white rounded-2xl border border-[#e6dcd0] overflow-x-auto' },
@@ -1300,7 +1350,8 @@
               if (!dateStr) return h('div', { key: `e_${idx}`, className: 'min-h-[108px] border-r border-b border-[#f0e8de] bg-[#fcfaf7]' });
               const dayApts = apts.filter((a) => a.date === dateStr).sort((a, b) => (a.startTime || '').localeCompare(b.startTime || ''));
               const isClosed = offs.some((o) => o.date === dateStr && o.type === 'store_closed');
-              const empOffs = offs.filter((o) => o.date === dateStr && o.type !== 'store_closed');
+              const empOffs = offs.filter((o) => o.date === dateStr && (o.type === 'off' || o.type === 'annual'));
+              const dayTasks = offs.filter((o) => o.date === dateStr && o.type === 'store_task');
 
               return h('div', {
                 key: dateStr,
@@ -1312,9 +1363,15 @@
                   isClosed && h('span', { className: 'text-[9px] font-black text-red-600 bg-red-100 px-1 rounded' }, '公休')
                 ),
                 empOffs.map((o) => {
-                  const emp = emps.find((e) => e.id === o.employeeId);
+                  const emp = allEmps.find((e) => e.id === o.employeeId);
                   return h('div', { key: o.id, className: 'text-[10px] font-bold text-orange-600 bg-orange-50 rounded px-1 mt-0.5' }, `${emp?.name || ''} ${o.type === 'annual' ? '特休' : '排休'}`);
                 }),
+                dayTasks.map((t) => h('div', {
+                  key: t.id,
+                  onClick: (e) => { e.stopPropagation(); setSelectedDate(dateStr); if (isAdmin) setTaskModal({ dateStr, id: t.id, note: t.note || '' }); },
+                  className: 'text-[10px] font-bold text-violet-700 bg-violet-50 rounded px-1 mt-0.5 truncate',
+                  title: `店務：${t.note || ''}`,
+                }, `店務：${t.note || ''}`)),
                 dayApts.map((a) => {
                   const isCompleted = a.status === 'completed';
                   const designerText = Array.isArray(a.items) && a.items.length > 0
@@ -1353,17 +1410,68 @@
           )
         ),
         pendingToggleOff && h(ConfirmModal, {
-          title: pendingToggleOff.exists ? `確定取消 ${pendingToggleOff.dateStr} 的${pendingToggleOff.label}？` : `確定將 ${pendingToggleOff.dateStr} 標記為${pendingToggleOff.label}？`,
-          desc: pendingToggleOff.warning || (pendingToggleOff.label === '全店公休' ? '全店公休會影響當天所有人員的預約顯示，請確認日期正確。' : '請確認日期與人員正確，避免誤觸改到班表。'),
-          confirmText: pendingToggleOff.exists ? '確定取消標記' : (pendingToggleOff.warning ? '仍確定標記' : '確定標記'),
+          title: pendingToggleOff.mode === 'store_closed'
+            ? (pendingToggleOff.action === 'cancel' ? `確定取消 ${pendingToggleOff.dateStr} 的全店公休？` : `確定將 ${pendingToggleOff.dateStr} 標記為全店公休？`)
+            : (pendingToggleOff.action === 'cancel'
+              ? `確定取消 ${pendingToggleOff.employeeName} ${pendingToggleOff.dateStr} 的${pendingToggleOff.label}？`
+              : pendingToggleOff.action === 'switch'
+                ? `確定將 ${pendingToggleOff.employeeName} ${pendingToggleOff.dateStr} 由${pendingToggleOff.fromLabel}改為${pendingToggleOff.label}？`
+                : `確定將 ${pendingToggleOff.employeeName} ${pendingToggleOff.dateStr} 標記為${pendingToggleOff.label}？`),
+          desc: pendingToggleOff.warning || (pendingToggleOff.mode === 'store_closed'
+            ? '全店公休會影響當天所有人員的預約顯示，請確認日期正確。'
+            : pendingToggleOff.action === 'switch'
+              ? `同一天已有${pendingToggleOff.fromLabel}，確定後會改成${pendingToggleOff.label}，不會刪除。`
+              : '請確認日期與人員正確，避免誤觸改到班表。'),
+          confirmText: pendingToggleOff.action === 'cancel' ? '確定取消標記' : (pendingToggleOff.warning ? '仍確定標記' : '確定標記'),
           confirmClass: 'bg-[#8c6b4f]',
           onCancel: () => setPendingToggleOff(null),
-          onConfirm: () => { const d = pendingToggleOff.dateStr; setPendingToggleOff(null); toggleOff(d); },
+          onConfirm: () => { const pending = pendingToggleOff; setPendingToggleOff(null); toggleOff(pending); },
+        }),
+        taskModal && h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3 text-xs font-bold border border-[#e6dcd0]' },
+            h('div', { className: 'font-black text-sm' }, `${taskModal.id ? '編輯店務' : '新增店務'} — ${taskModal.dateStr}`),
+            h('input', {
+              type: 'text',
+              value: taskModal.note,
+              autoFocus: true,
+              placeholder: '例：盤點、廠商來訪、課程',
+              onChange: (e) => setTaskModal({ ...taskModal, note: e.target.value }),
+              onKeyDown: (e) => { if (e.key === 'Enter') saveTask(); },
+              className: 'w-full rounded-xl border border-[#e0d5c8] px-3 py-2 font-bold',
+            }),
+            !String(taskModal.note || '').trim() && h('div', { className: 'text-[#9c826b]' }, '請填寫店務備註後再儲存；同一天可以新增多筆店務。'),
+            h('div', { className: 'flex gap-2' },
+              taskModal.id && h('button', {
+                type: 'button',
+                onClick: () => { setPendingDeleteTask(taskModal); setTaskModal(null); },
+                className: 'px-3 py-2 rounded-xl bg-red-50 text-red-600 border border-red-200 font-black',
+              }, '刪除'),
+              h('button', { type: 'button', onClick: () => setTaskModal(null), className: 'flex-1 py-2 rounded-xl border border-[#e0d5c8] bg-white font-black' }, '取消'),
+              h('button', {
+                type: 'button',
+                onClick: saveTask,
+                disabled: !String(taskModal.note || '').trim(),
+                className: 'flex-1 py-2 rounded-xl bg-violet-600 text-white font-black disabled:opacity-40',
+              }, '儲存店務')
+            )
+          )
+        ),
+        pendingDeleteTask && h(ConfirmModal, {
+          title: `確定刪除 ${pendingDeleteTask.dateStr} 的店務「${pendingDeleteTask.note || ''}」？`,
+          desc: '刪除後月曆與當日畫面都不會再顯示這筆店務備註。',
+          confirmText: '確定刪除',
+          confirmClass: 'bg-red-500',
+          onCancel: () => setPendingDeleteTask(null),
+          onConfirm: () => {
+            const id = pendingDeleteTask.id;
+            setPendingDeleteTask(null);
+            if (isAdmin && id) setDaysOff((prev) => prev.filter((o) => o.id !== id));
+          },
         })
       );
     }
 
-    function DailyView({ date, setDate, employees, appointments, customers, checkouts, lineTemplates, onEdit, onCheckout }) {
+    function DailyView({ date, setDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, onEdit, onCheckout }) {
       const [viewingCustomerName, setViewingCustomerName] = useState(null);
       const [copiedId, setCopiedId] = useState(null);
       const emps = Array.isArray(employees) ? employees : [];
@@ -1371,6 +1479,7 @@
       const cusList = Array.isArray(customers) ? customers : [];
       const chkList = Array.isArray(checkouts) ? checkouts : [];
       const dayApts = apts.filter((a) => a.date === date).sort((a, b) => (a.startTime || '').localeCompare(b.startTime || ''));
+      const storeTasks = (Array.isArray(daysOff) ? daysOff : []).filter((d) => d.date === date && d.type === 'store_task');
 
       const handleCopyRemind = (a) => {
         const msg = formatRemindMsg(lineTemplates?.remind, {
@@ -1389,6 +1498,9 @@
         h('div', { className: 'bg-white p-3 rounded-2xl border border-[#e6dcd0] flex items-center justify-between' },
           h('span', { className: 'font-black text-sm' }, `${formatDateLabel(date)}（共 ${dayApts.length} 筆）`),
           h('input', { type: 'date', value: date, onChange: (e) => { if (e.target.value) setDate(e.target.value); }, className: 'rounded-xl border border-[#e0d5c8] px-3 py-1.5 text-xs font-bold' })
+        ),
+        storeTasks.length > 0 && h('div', { className: 'p-2.5 rounded-xl bg-violet-50 border border-violet-200 text-violet-700 text-xs font-black space-y-0.5' },
+          storeTasks.map((t) => h('div', { key: t.id }, `店務：${t.note || ''}`))
         ),
         dayApts.length === 0
           ? h('div', { className: 'bg-white rounded-2xl p-8 text-center text-xs font-bold text-[#9c826b] border border-[#e6dcd0]' }, '本日尚無預約紀錄')
@@ -1674,7 +1786,7 @@
         const offs = Array.isArray(daysOff) ? daysOff : [];
         if (offs.some((o) => o.date === date && o.type === 'store_closed')) warnings.push(`${date} 是全店公休日`);
         designerIds.forEach((dId) => {
-          const off = offs.find((o) => o.date === date && o.employeeId === dId && o.type !== 'store_closed');
+          const off = offs.find((o) => o.date === date && o.employeeId === dId && (o.type === 'off' || o.type === 'annual'));
           if (off) warnings.push(`${nameOf(dId)} ${date} ${off.type === 'annual' ? '特休' : '排休'}`);
         });
         (Array.isArray(appointments) ? appointments : []).forEach((other) => {
@@ -3537,8 +3649,8 @@
             h('div', { className: 'p-3 md:p-5 flex-1 overflow-y-auto' },
               h(ErrorBoundary, { key: activeTab },
                 activeTab === 'calendar' && h(PersonalCalendarView, { date: selectedDate, setDate: setSelectedDate, employees: visibleEmployees, appointments, daysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
-                activeTab === 'month' && h(MonthCalendarView, { selectedDate, setSelectedDate, employees: visibleEmployees, appointments, daysOff, setDaysOff, currentUser, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
-                activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, lineTemplates, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); }, onCheckout: (a) => { setCheckoutApt(a); setActiveTab('checkout'); } }),
+                activeTab === 'month' && h(MonthCalendarView, { key: currentUser.id, selectedDate, setSelectedDate, employees: visibleEmployees, allEmployees: employees, appointments, daysOff, setDaysOff, currentUser, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
+                activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); }, onCheckout: (a) => { setCheckoutApt(a); setActiveTab('checkout'); } }),
                 activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, lineTemplates, isAdmin, onDone: () => {} }),
                 activeTab === 'customers' && h(CustomersView, { customers, setCustomers, checkouts, employees }),
                 activeTab === 'wallet' && h(WalletView, { customers, setCustomers, topupPlans, setTopupPlans, isAdmin }),
