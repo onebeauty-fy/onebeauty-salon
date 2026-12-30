@@ -246,7 +246,9 @@
           : [];
       } else if (field === 'services') {
         r.name = strField(r.name); r.category = strField(r.category) || '未分類';
-        r.price = Math.max(0, numField(r.price)); r.duration = Math.max(0, numField(r.duration, 60));
+        r.price = Math.max(0, numField(r.price));
+        const dur = Math.round(numField(r.duration, 60));
+        r.duration = dur >= 1 ? Math.min(dur, 720) : 60;
         r.isProduct = Boolean(r.isProduct);
       } else if (field === 'customers') {
         r.name = strField(r.name); r.phone = strField(r.phone);
@@ -263,7 +265,7 @@
         ['subtotal', 'total', 'lineDiscountAmount', 'googleDiscountAmount', 'customDiscountAmount', 'originalTotal', 'refundedTotal'].forEach((k) => { if (r[k] !== undefined) r[k] = numField(r[k]); });
         r.items = sanitizeItems(r.items);
         const pay = isPlainObject(r.payments) ? r.payments : {};
-        r.payments = { cash: numField(pay.cash), linePay: numField(pay.linePay), transfer: numField(pay.transfer), wallet: numField(pay.wallet) };
+        r.payments = { cash: numField(pay.cash), linePay: numField(pay.linePay), jko: numField(pay.jko), transfer: numField(pay.transfer), wallet: numField(pay.wallet) };
       } else if (field === 'daysOff') {
         r.date = strField(r.date); r.employeeId = strField(r.employeeId); r.type = strField(r.type) || 'off';
       } else if (field === 'ledger') {
@@ -406,11 +408,12 @@
       if (amt < 0 && refundedTotal + Math.abs(amt) > originalTotal) {
         return { error: `累計退款不可超過原結帳總額 $${originalTotal}（已退 $${refundedTotal}）` };
       }
-      const payments = { cash: 0, linePay: 0, transfer: 0, wallet: 0, ...(isPlainObject(chk.payments) ? chk.payments : {}) };
+      const paySrc = isPlainObject(chk.payments) ? chk.payments : {};
+      const payments = { cash: numField(paySrc.cash), linePay: numField(paySrc.linePay), jko: numField(paySrc.jko), transfer: numField(paySrc.transfer), wallet: numField(paySrc.wallet) };
       let walletRefund = 0;
       if (amt < 0) {
         let remain = Math.abs(amt);
-        ['wallet', 'cash', 'linePay', 'transfer'].forEach((k) => {
+        ['wallet', 'cash', 'linePay', 'jko', 'transfer'].forEach((k) => {
           const cut = Math.min(Math.max(0, Number(payments[k] || 0)), remain);
           payments[k] = Math.max(0, Number(payments[k] || 0)) - cut;
           if (k === 'wallet') walletRefund = cut;
@@ -439,6 +442,66 @@
         updatedAt: new Date().toISOString(),
       };
       return { checkout, walletRefund };
+    }
+    // 營運報表月統計：來客數、新舊客（系統內首次消費）、品項消費次數。
+    function calcMonthlyReportStats(checkouts, month) {
+      const all = (Array.isArray(checkouts) ? checkouts : []).filter((c) => c && typeof c.date === 'string');
+      const list = all.filter((c) => c.date.startsWith(month));
+      const nameOf = (c) => String(c.customerName || '').trim();
+      const firstMonthByName = {};
+      all.forEach((c) => {
+        const name = nameOf(c);
+        if (!name) return;
+        const m = c.date.slice(0, 7);
+        if (!firstMonthByName[name] || m < firstMonthByName[name]) firstMonthByName[name] = m;
+      });
+      const monthNames = new Set();
+      let walkInCount = 0;
+      list.forEach((c) => {
+        const name = nameOf(c);
+        if (name) monthNames.add(name); else walkInCount += 1;
+      });
+      let newCount = 0;
+      let oldCount = 0;
+      monthNames.forEach((name) => {
+        if (firstMonthByName[name] === month) newCount += 1; else oldCount += 1;
+      });
+      const itemMap = {};
+      list.forEach((c) => {
+        (Array.isArray(c.items) ? c.items : []).forEach((i) => {
+          if (!i) return;
+          const name = String(i.serviceName || '').trim() || '未命名品項';
+          if (name.startsWith('業績調整/退款')) return;
+          const qtyRaw = Number(i.qty);
+          const qty = Number.isFinite(qtyRaw) && qtyRaw > 0 ? qtyRaw : 1;
+          if (!itemMap[name]) itemMap[name] = { name, count: 0, amount: 0 };
+          itemMap[name].count += qty;
+          itemMap[name].amount += Number(i.price || 0) || 0;
+        });
+      });
+      const itemStats = Object.values(itemMap).sort((a, b) => (b.count - a.count) || (b.amount - a.amount) || a.name.localeCompare(b.name));
+      return {
+        visitCount: list.length,
+        uniqueCustomers: monthNames.size + walkInCount,
+        walkInCount,
+        newCount,
+        oldCount,
+        newRatio: (newCount + oldCount) > 0 ? newCount / (newCount + oldCount) : 0,
+        itemStats,
+        itemTotalCount: itemStats.reduce((sum, i) => sum + i.count, 0),
+      };
+    }
+    function calcPaymentTotals(list) {
+      return (Array.isArray(list) ? list : []).reduce(
+        (acc, c) => ({
+          cash: acc.cash + (Number(c.payments?.cash || 0) || 0),
+          linePay: acc.linePay + (Number(c.payments?.linePay || 0) || 0),
+          jko: acc.jko + (Number(c.payments?.jko || 0) || 0),
+          transfer: acc.transfer + (Number(c.payments?.transfer || 0) || 0),
+          wallet: acc.wallet + (Number(c.payments?.wallet || 0) || 0),
+        }),
+        { cash: 0, linePay: 0, jko: 0, transfer: 0, wallet: 0 }
+      );
     }
     function saveLocalBackup(payload, reason) {
       try {
@@ -787,6 +850,34 @@
     function itemLabel(it) {
       const name = it?.serviceName || '';
       return itemQty(it) > 1 ? `${name} ×${itemQty(it)}` : name;
+    }
+    // 服務操作時間（分鐘）：設定頁可改；舊服務無 duration 或為 0 時以 60 分計。
+    function serviceDurationMinutes(srv) {
+      const d = Math.round(Number(srv?.duration));
+      return Number.isFinite(d) && d >= 1 ? Math.min(d, 720) : 60;
+    }
+    // 預估總時長＝各項目操作時間 × 數量加總；產品不計時；查不到的自訂項目以 60 分計。
+    function estimateItemsMinutes(items, services) {
+      const list = Array.isArray(services) ? services : [];
+      return (Array.isArray(items) ? items : []).reduce((sum, it) => {
+        if (!it) return sum;
+        const srv = list.find((x) => x.name === it.serviceName);
+        if (it.isProduct || (srv && srv.isProduct)) return sum;
+        return sum + serviceDurationMinutes(srv) * itemQty(it);
+      }, 0);
+    }
+    function formatDurationLabel(mins) {
+      const m = Math.max(0, Math.round(Number(mins) || 0));
+      if (m < 60) return `${m} 分鐘`;
+      const hPart = Math.floor(m / 60);
+      const mPart = m % 60;
+      return mPart ? `${hPart} 小時 ${mPart} 分` : `${hPart} 小時`;
+    }
+    // 結束時間上限 22:00（時間選單範圍）；超過時 capped=true 供畫面提示手動確認。
+    function calcEndTime(startTime, totalMinutes) {
+      const raw = timeToMinutes(startTime) + Math.max(0, Math.round(Number(totalMinutes) || 0));
+      const capped = raw > 1320;
+      return { endTime: minutesToTime(raw), capped };
     }
     // 統一套用項目修改：改數量/單價/總價時重算總價並依原比例重分拆帳；改第一位設計師/指定時同步進 splits。
     function applyItemPatch(it, patch) {
@@ -1421,7 +1512,12 @@
       const [searchQuery, setSearchQuery] = useState('');
       const [date, setDate] = useState(apt?.date || initialDate);
       const [startTime, setStartTime] = useState(apt?.startTime || '10:30');
-      const [endTime, setEndTime] = useState(apt?.endTime || '12:00');
+      const [endTime, setEndTime] = useState(() => {
+        if (apt?.endTime) return apt.endTime;
+        const firstSrv = services.find((x) => !x.isProduct) || services[0];
+        const mins = firstSrv && !firstSrv.isProduct ? serviceDurationMinutes(firstSrv) : 60;
+        return calcEndTime(apt?.startTime || '10:30', mins).endTime;
+      });
       const [notes, setNotes] = useState(apt?.notes || '');
       const [selectedCategory, setSelectedCategory] = useState('全部');
       const [formError, setFormError] = useState('');
@@ -1493,11 +1589,28 @@
         return base;
       }, [employees, allEmployees, items]);
 
-      const updateItem = (idx, patch) => setItems((prev) => prev.map((it, i) => (i === idx ? applyItemPatch(it, patch) : it)));
+      // 結束時間自動計算：只在改項目（服務/數量）、新增/刪除項目、改開始時間時重算；
+      // 手動改結束時間後不會被覆寫，直到下一次動項目或開始時間才重新計算。
+      const recalcEndTime = (nextItems, nextStart) => {
+        const total = estimateItemsMinutes(nextItems, services);
+        if (total > 0) setEndTime(calcEndTime(nextStart || startTime, total).endTime);
+      };
+      const updateItem = (idx, patch) => {
+        const next = items.map((it, i) => (i === idx ? applyItemPatch(it, patch) : it));
+        setItems(next);
+        if (Object.prototype.hasOwnProperty.call(patch, 'serviceName') || Object.prototype.hasOwnProperty.call(patch, 'qty')) {
+          recalcEndTime(next);
+        }
+      };
+      const removeItem = (idx) => {
+        const next = items.filter((_, i) => i !== idx);
+        setItems(next);
+        recalcEndTime(next);
+      };
       const addItem = () => {
         const firstSrv = services.find((s) => !s.isProduct) || services[0];
-        setItems((prev) => [
-          ...prev,
+        const next = [
+          ...items,
           {
             id: newId('it'),
             serviceName: firstSrv?.name || '',
@@ -1508,8 +1621,13 @@
             qty: 1,
             unitPrice: firstSrv?.price ?? 0,
           },
-        ]);
+        ];
+        setItems(next);
+        recalcEndTime(next);
       };
+      const estimatedMinutes = estimateItemsMinutes(items, services);
+      const endCapped = estimatedMinutes > 0 && timeToMinutes(startTime) + estimatedMinutes > 1320;
+      const endTimeOptions = TIME_OPTIONS.includes(endTime) ? TIME_OPTIONS : [...TIME_OPTIONS, endTime].sort();
 
       const build = () => {
         const name = customerName.trim();
@@ -1613,8 +1731,14 @@
               ),
               h('div', { className: 'grid grid-cols-3 gap-2' },
                 h('input', { type: 'date', value: date, onChange: (e) => { if (e.target.value) setDate(e.target.value); }, className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }),
-                h('select', { value: startTime, onChange: (e) => setStartTime(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }, TIME_OPTIONS.map((t) => h('option', { key: t, value: t }, t))),
-                h('select', { value: endTime, onChange: (e) => setEndTime(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }, TIME_OPTIONS.map((t) => h('option', { key: t, value: t }, t)))
+                h('select', { value: startTime, title: '開始時間', onChange: (e) => { setStartTime(e.target.value); recalcEndTime(items, e.target.value); }, className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }, TIME_OPTIONS.map((t) => h('option', { key: t, value: t }, t))),
+                h('select', { value: endTime, title: '結束時間（可手動調整）', onChange: (e) => setEndTime(e.target.value), className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }, endTimeOptions.map((t) => h('option', { key: t, value: t }, t)))
+              ),
+              h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' },
+                estimatedMinutes > 0
+                  ? `預估總時長 ${formatDurationLabel(estimatedMinutes)}，結束時間會依項目操作時間自動帶入；結束時間可手動調整，之後再改項目或開始時間才會重新計算。`
+                  : '結束時間可手動調整；選了服務項目後會依操作時間自動帶入。',
+                endCapped && h('span', { className: 'text-red-600 font-black' }, ' 預估結束超過 22:00，已先帶入 22:00，請確認開始時間或手動調整。')
               ),
               h('div', { className: 'space-y-2' },
                 h('div', { className: 'flex items-center justify-between' },
@@ -1636,7 +1760,6 @@
                       onChange: (e) => {
                         const srv = services.find((s) => s.name === e.target.value);
                         updateItem(idx, { serviceName: e.target.value, unitPrice: srv?.price ?? itemUnitPrice(it), isProduct: Boolean(srv?.isProduct) });
-                        if (srv && !srv.isProduct && idx === 0 && srv.duration) setEndTime(minutesToTime(timeToMinutes(startTime) + srv.duration));
                       },
                       className: 'flex-1 rounded-lg border bg-white px-2 py-1.5',
                     },
@@ -1656,7 +1779,7 @@
                             ];
                           })()
                     ),
-                    items.length > 1 && !isCompleted && h('button', { type: 'button', onClick: () => setItems((p) => p.filter((_, i) => i !== idx)), className: 'text-red-500 px-1' }, '×')
+                    items.length > 1 && !isCompleted && h('button', { type: 'button', onClick: () => removeItem(idx), className: 'text-red-500 px-1' }, '×')
                   ),
                   h('div', { className: 'flex gap-2 items-center' },
                     h('select', { value: it.designerId, onChange: (e) => updateItem(idx, { designerId: e.target.value }), className: 'flex-1 rounded-lg border bg-white px-2 py-1.5' },
@@ -1720,7 +1843,7 @@
       const [customDiscountAmount, setCustomDiscountAmount] = useState(0);
       const [customDiscountReason, setCustomDiscountReason] = useState('');
       const [customDiscountBearer, setCustomDiscountBearer] = useState('company');
-      const [payments, setPayments] = useState({ cash: 0, linePay: 0, transfer: 0, wallet: 0 });
+      const [payments, setPayments] = useState({ cash: 0, linePay: 0, jko: 0, transfer: 0, wallet: 0 });
       const [notes, setNotes] = useState('');
       const [addOpen, setAddOpen] = useState(false);
       const [adjustModal, setAdjustModal] = useState(null);
@@ -1763,11 +1886,11 @@
       const applyWalletBalance = (targetTotal, currentPayments) => {
         const useWallet = Math.min(walletBal, Math.max(0, Number(targetTotal || 0)));
         const rest = Math.max(0, Number(targetTotal || 0) - useWallet);
-        const otherSum = Number(currentPayments?.linePay || 0) + Number(currentPayments?.transfer || 0);
+        const otherSum = Number(currentPayments?.linePay || 0) + Number(currentPayments?.jko || 0) + Number(currentPayments?.transfer || 0);
         if (otherSum > 0 && otherSum <= rest) {
-          return { cash: Math.max(0, rest - otherSum), linePay: Number(currentPayments.linePay || 0), transfer: Number(currentPayments.transfer || 0), wallet: useWallet };
+          return { cash: Math.max(0, rest - otherSum), linePay: Number(currentPayments.linePay || 0), jko: Number(currentPayments.jko || 0), transfer: Number(currentPayments.transfer || 0), wallet: useWallet };
         }
-        return { cash: rest, linePay: 0, transfer: 0, wallet: useWallet };
+        return { cash: rest, linePay: 0, jko: 0, transfer: 0, wallet: useWallet };
       };
 
       useEffect(() => {
@@ -1789,13 +1912,13 @@
           const bal = Math.max(0, Number(matchedCus?.wallet || 0));
           const initSub = list.reduce((s, i) => s + Number(i.price || 0), 0);
           const useWallet = Math.min(bal, initSub);
-          setPayments({ cash: Math.max(0, initSub - useWallet), linePay: 0, transfer: 0, wallet: useWallet });
+          setPayments({ cash: Math.max(0, initSub - useWallet), linePay: 0, jko: 0, transfer: 0, wallet: useWallet });
           setNotes(checkoutApt.notes || '');
           setToastMsg('');
         }
       }, [checkoutApt]);
 
-      const paySum = Number(payments.cash || 0) + Number(payments.linePay || 0) + Number(payments.transfer || 0) + Number(payments.wallet || 0);
+      const paySum = Number(payments.cash || 0) + Number(payments.linePay || 0) + Number(payments.jko || 0) + Number(payments.transfer || 0) + Number(payments.wallet || 0);
       const pending = appointments.filter((a) => a.date === date && a.status !== 'completed');
       const dayCheckouts = checkouts.filter((c) => c.date === date);
 
@@ -1835,7 +1958,7 @@
           customDiscountReason: customDiscountReason.trim(),
           customDiscountBearer: customDisc > 0 ? customDiscountBearer : null,
           total,
-          payments: { cash: Number(payments.cash || 0), linePay: Number(payments.linePay || 0), transfer: Number(payments.transfer || 0), wallet: Number(payments.wallet || 0) },
+          payments: { cash: Number(payments.cash || 0), linePay: Number(payments.linePay || 0), jko: Number(payments.jko || 0), transfer: Number(payments.transfer || 0), wallet: Number(payments.wallet || 0) },
           notes: notes.trim(),
           originalTotal: total,
           refundedTotal: 0,
@@ -1855,15 +1978,7 @@
         if (onDone) onDone();
       };
 
-      const payTotals = dayCheckouts.reduce(
-        (acc, c) => ({
-          cash: acc.cash + Number(c.payments?.cash || 0),
-          linePay: acc.linePay + Number(c.payments?.linePay || 0),
-          transfer: acc.transfer + Number(c.payments?.transfer || 0),
-          wallet: acc.wallet + Number(c.payments?.wallet || 0),
-        }),
-        { cash: 0, linePay: 0, transfer: 0, wallet: 0 }
-      );
+      const payTotals = calcPaymentTotals(dayCheckouts);
 
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-3 rounded-2xl border border-[#e6dcd0] flex justify-between items-center' },
@@ -1940,13 +2055,13 @@
           ),
           h('div', { className: 'p-3 rounded-xl bg-[#faf6f0] flex justify-between font-black' }, h('span', null, '應付總金額'), h('span', { className: 'text-lg text-[#8c6b4f]' }, `$${total}`)),
           h('div', { className: 'grid grid-cols-2 md:grid-cols-4 gap-2' },
-            [['cash', '現金'], ['linePay', 'LINE Pay'], ['transfer', '轉帳'], ['wallet', '儲值扣款']].map(([k, label]) =>
+            [['cash', '現金'], ['linePay', 'LINE Pay'], ['jko', '街口支付'], ['transfer', '轉帳'], ['wallet', '儲值扣款']].map(([k, label]) =>
               h('div', { key: k },
                 h('div', { className: 'flex justify-between mb-1' },
                   h('span', null, label),
                   h('div', { className: 'flex items-center gap-1.5' },
-                    h('button', { type: 'button', onClick: () => { const otherSum = ['cash', 'linePay', 'transfer', 'wallet'].filter((x) => x !== k).reduce((s, x) => s + Number(payments[x] || 0), 0); const rem = Math.max(0, total - otherSum); setPayments((p) => ({ ...p, [k]: k === 'wallet' ? Math.min(walletBal, rem) : rem })); }, className: 'text-[10px] text-emerald-700 underline' }, '補差額'),
-                    h('button', { type: 'button', onClick: () => setPayments({ cash: 0, linePay: 0, transfer: 0, wallet: 0, [k]: k === 'wallet' ? Math.min(walletBal, total) : total }), className: 'text-[10px] text-[#8c6b4f] underline' }, '全額')
+                    h('button', { type: 'button', onClick: () => { const otherSum = ['cash', 'linePay', 'jko', 'transfer', 'wallet'].filter((x) => x !== k).reduce((s, x) => s + Number(payments[x] || 0), 0); const rem = Math.max(0, total - otherSum); setPayments((p) => ({ ...p, [k]: k === 'wallet' ? Math.min(walletBal, rem) : rem })); }, className: 'text-[10px] text-emerald-700 underline' }, '補差額'),
+                    h('button', { type: 'button', onClick: () => setPayments({ cash: 0, linePay: 0, jko: 0, transfer: 0, wallet: 0, [k]: k === 'wallet' ? Math.min(walletBal, total) : total }), className: 'text-[10px] text-[#8c6b4f] underline' }, '全額')
                   )
                 ),
                 h('input', { type: 'number', value: payments[k], onChange: (e) => setPayments((p) => ({ ...p, [k]: Number(e.target.value) })), className: 'w-full rounded-xl border px-2.5 py-1.5 text-right' })
@@ -1962,6 +2077,7 @@
             h('div', { className: 'flex flex-wrap gap-2 text-[11px] text-[#6e5540]' },
               h('span', null, `現金 $${payTotals.cash}`),
               h('span', null, `LINE Pay $${payTotals.linePay}`),
+              h('span', null, `街口 $${payTotals.jko}`),
               h('span', null, `轉帳 $${payTotals.transfer}`),
               h('span', null, `儲值 $${payTotals.wallet}`)
             )
@@ -1975,6 +2091,7 @@
                 const parts = [];
                 if (Number(p.cash || 0) > 0) parts.push(`現金 $${Number(p.cash)}`);
                 if (Number(p.linePay || 0) > 0) parts.push(`LINE Pay $${Number(p.linePay)}`);
+                if (Number(p.jko || 0) > 0) parts.push(`街口支付 $${Number(p.jko)}`);
                 if (Number(p.transfer || 0) > 0) parts.push(`轉帳 $${Number(p.transfer)}`);
                 if (Number(p.wallet || 0) > 0) parts.push(`儲值 $${Number(p.wallet)}`);
                 return h('div', { className: 'text-[11px] text-[#6e5540]' }, `付款：${parts.length > 0 ? parts.join(' / ') : '未填寫'}`);
@@ -2385,10 +2502,8 @@
       const googleDisc = list.reduce((s, c) => s + Number(c.googleDiscountAmount || 0), 0);
       const customDiscCompany = list.filter((c) => c.customDiscountBearer !== 'designer').reduce((s, c) => s + Number(c.customDiscountAmount || 0), 0);
       const customDiscDesigner = list.filter((c) => c.customDiscountBearer === 'designer').reduce((s, c) => s + Number(c.customDiscountAmount || 0), 0);
-      const payTotals = list.reduce(
-        (acc, c) => ({ cash: acc.cash + Number(c.payments?.cash || 0), linePay: acc.linePay + Number(c.payments?.linePay || 0), transfer: acc.transfer + Number(c.payments?.transfer || 0), wallet: acc.wallet + Number(c.payments?.wallet || 0) }),
-        { cash: 0, linePay: 0, transfer: 0, wallet: 0 }
-      );
+      const payTotals = calcPaymentTotals(list);
+      const stats = calcMonthlyReportStats(checkouts, month);
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' }, h('span', { className: 'font-black text-sm' }, '營運報表月份'), h('input', { type: 'month', value: month, onChange: (e) => { if (e.target.value) setMonth(e.target.value); }, className: 'rounded-xl border px-3 py-1.5' })),
         h('div', { className: 'grid grid-cols-2 md:grid-cols-4 gap-3' },
@@ -2402,6 +2517,7 @@
             h('div', { className: 'font-black text-sm' }, '付款方式統計'),
             h('div', { className: 'flex justify-between' }, h('span', null, '現金'), h('span', null, `$${payTotals.cash}`)),
             h('div', { className: 'flex justify-between' }, h('span', null, 'LINE Pay'), h('span', null, `$${payTotals.linePay}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '街口支付'), h('span', null, `$${payTotals.jko}`)),
             h('div', { className: 'flex justify-between' }, h('span', null, '轉帳'), h('span', null, `$${payTotals.transfer}`)),
             h('div', { className: 'flex justify-between' }, h('span', null, '儲值扣款'), h('span', null, `$${payTotals.wallet}`))
           ),
@@ -2411,6 +2527,29 @@
             h('div', { className: 'flex justify-between' }, h('span', null, 'Google 評論折抵'), h('span', null, `-$${googleDisc}`)),
             h('div', { className: 'flex justify-between' }, h('span', null, '自訂折扣（算公司）'), h('span', null, `-$${customDiscCompany}`)),
             h('div', { className: 'flex justify-between' }, h('span', null, '自訂折扣（算設計師）'), h('span', null, `-$${customDiscDesigner}`))
+          )
+        ),
+        h('div', { className: 'grid md:grid-cols-2 gap-3' },
+          h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
+            h('div', { className: 'font-black text-sm' }, '來客與新舊客統計'),
+            h('div', { className: 'flex justify-between' }, h('span', null, '來客數（結帳次數）'), h('span', null, `${stats.visitCount} 次`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '不重複顧客數'), h('span', null, `${stats.uniqueCustomers} 人`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '新客（系統內首次消費）'), h('span', null, `${stats.newCount} 人`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '舊客（本月前已有消費）'), h('span', null, `${stats.oldCount} 人`)),
+            h('div', { className: 'flex justify-between pt-1 border-t border-[#e6dcd0] font-black text-[#8c6b4f]' }, h('span', null, '新客占比'), h('span', null, `${Math.round(stats.newRatio * 100)}%`)),
+            h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, `新客以系統內首次結帳月份判定；舊系統匯入顧客若無歷史結帳紀錄，首次消費會列為新客。${stats.walkInCount > 0 ? `本月散客 ${stats.walkInCount} 筆，各自計 1 人，未計入新舊客。` : ''}`)
+          ),
+          h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
+            h('div', { className: 'flex justify-between items-center' }, h('span', { className: 'font-black text-sm' }, '品項消費次數'), h('span', { className: 'text-[#9c826b]' }, `共 ${stats.itemTotalCount} 次`)),
+            stats.itemStats.length === 0
+              ? h('div', { className: 'text-[#9c826b]' }, '本月尚無結帳品項')
+              : h('div', { className: 'max-h-80 overflow-y-auto pr-1 space-y-1.5' },
+                  stats.itemStats.map((i) => h('div', { key: i.name, className: 'flex justify-between gap-2' },
+                    h('span', { className: 'min-w-0 break-words' }, i.name),
+                    h('span', { className: 'shrink-0' }, `${i.count} 次 · $${i.amount}`)
+                  ))
+                ),
+            h('div', { className: 'text-[11px] text-[#9c826b]' }, '次數依數量加總（例如卸甲 ×2 計 2 次），不含業績調整／退款。')
           )
         )
       );
@@ -2574,7 +2713,7 @@
     function buildCheckoutCsvRows(checkouts, employees) {
       const empName = {};
       (Array.isArray(employees) ? employees : []).forEach((e) => { if (e && e.id) empName[e.id] = e.name || ''; });
-      const rows = [['日期', '顧客姓名', '項目', '設計師', '小計', '折扣合計', '總額', '現金', 'LINE Pay', '轉帳', '儲值扣款', '備註']];
+      const rows = [['日期', '顧客姓名', '項目', '設計師', '小計', '折扣合計', '總額', '現金', 'LINE Pay', '街口支付', '轉帳', '儲值扣款', '備註']];
       const sorted = [...(Array.isArray(checkouts) ? checkouts : [])].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
       sorted.forEach((c) => {
         const items = Array.isArray(c.items) ? c.items : [];
@@ -2586,7 +2725,7 @@
         rows.push([
           c.date || '', c.customerName || '', itemText, designers,
           Number(c.subtotal || 0) || 0, discount, Number(c.total || 0) || 0,
-          Number(c.payments?.cash || 0) || 0, Number(c.payments?.linePay || 0) || 0,
+          Number(c.payments?.cash || 0) || 0, Number(c.payments?.linePay || 0) || 0, Number(c.payments?.jko || 0) || 0,
           Number(c.payments?.transfer || 0) || 0, Number(c.payments?.wallet || 0) || 0,
           c.notes || '',
         ]);
@@ -2597,6 +2736,7 @@
     function SettingsView({ services, setServices, categories, setCategories, topupPlans, setTopupPlans, lineTemplates, setLineTemplates, customers, setCustomers, checkouts, employees, onExportData, onImportData }) {
       const [name, setName] = useState('');
       const [price, setPrice] = useState('');
+      const [duration, setDuration] = useState('60');
       const [category, setCategory] = useState(categories[0] || '美甲');
       const [newCategory, setNewCategory] = useState('');
       const [newTpAmt, setNewTpAmt] = useState('');
@@ -2664,9 +2804,9 @@
 
       const addSrv = () => {
         if (!name.trim() || Number(price || 0) < 0 || !Number.isFinite(Number(price || 0))) return;
-        setServices((prev) => [...prev, { id: newId('srv'), category, name: name.trim(), price: Math.max(0, Number(price || 0)), duration: 60, isProduct: category === '產品' }]);
+        setServices((prev) => [...prev, { id: newId('srv'), category, name: name.trim(), price: Math.max(0, Number(price || 0)), duration: serviceDurationMinutes({ duration: Number(duration) }), isProduct: category === '產品' }]);
         setExpandedCats((prev) => ({ ...prev, [category]: true }));
-        setName(''); setPrice('');
+        setName(''); setPrice(''); setDuration('60');
       };
 
       const moveServiceInCategory = (serviceId, cat, dir) => {
@@ -2686,6 +2826,7 @@
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
           h('div', { className: 'font-black text-sm' }, '服務項目與產品管理'),
+          h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, '每個服務可設定操作時間（分鐘），新增預約選項目時結束時間會自動依操作時間加總帶入，也可再手動調整。產品不計入預估時間；沒設定過的項目以 60 分鐘計算。'),
           h('div', { className: 'p-3 rounded-xl bg-[#fcfaf7] border border-[#e6dcd0] space-y-2' },
             h('div', { className: 'text-[#6e5540]' }, '自訂分類（可拖曳 ⋮⋮ 或用 ◀ ▶ 排序，新增後可於下方項目選擇）'),
             h('div', { className: 'flex flex-wrap gap-1.5 items-center' },
@@ -2737,6 +2878,10 @@
             h('select', { value: category, onChange: (e) => setCategory(e.target.value), className: 'rounded-xl border px-2 py-2' }, allCats.map((cat) => h('option', { key: cat, value: cat }, cat))),
             h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: '項目名稱', className: 'flex-1 min-w-[120px] rounded-xl border px-3 py-2' }),
             h('input', { type: 'number', value: price, onChange: (e) => setPrice(e.target.value), placeholder: '價格', className: 'w-24 rounded-xl border px-3 py-2' }),
+            h('label', { className: 'flex items-center gap-1 text-[#6e5540]' },
+              h('input', { type: 'number', min: 1, max: 720, step: 5, inputMode: 'numeric', value: duration, onChange: (e) => setDuration(e.target.value), placeholder: '分鐘', title: '操作時間（分鐘）', className: 'w-20 rounded-xl border px-3 py-2 text-right' }),
+              '分鐘'
+            ),
             h('button', { type: 'button', onClick: addSrv, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增')
           ),
           h('div', { className: 'space-y-2' },
@@ -2760,6 +2905,27 @@
                         h('input', { value: s.name, onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, name: e.target.value } : x))), className: 'flex-1 min-w-[120px] rounded-lg border bg-white px-2 py-1' }),
                         '$',
                         h('input', { type: 'number', value: s.price, onChange: (e) => setServices((p) => p.map((x) => (x.id === s.id ? { ...x, price: Math.max(0, Number(e.target.value || 0)) } : x))), className: 'w-20 rounded-lg border bg-white px-2 py-1 text-right' }),
+                        s.isProduct
+                          ? h('span', { className: 'text-[11px] text-[#9c826b]' }, '產品不計時')
+                          : h('label', { className: 'flex items-center gap-1 text-[#6e5540]', title: '操作時間（分鐘），離開欄位後儲存' },
+                              h('input', {
+                                key: `${s.id}-${serviceDurationMinutes(s)}`,
+                                type: 'number', min: 1, max: 720, step: 5, inputMode: 'numeric',
+                                defaultValue: serviceDurationMinutes(s),
+                                onBlur: (e) => {
+                                  const val = Math.round(Number(e.target.value));
+                                  if (!Number.isFinite(val) || val < 1) { e.target.value = serviceDurationMinutes(s); return; }
+                                  const clamped = Math.min(val, 720);
+                                  e.target.value = clamped;
+                                  if (clamped !== serviceDurationMinutes(s)) {
+                                    setServices((p) => p.map((x) => (x.id === s.id ? { ...x, duration: clamped } : x)));
+                                  }
+                                },
+                                onKeyDown: (e) => { if (e.key === 'Enter') e.target.blur(); },
+                                className: 'w-16 rounded-lg border bg-white px-2 py-1.5 text-right',
+                              }),
+                              '分鐘'
+                            ),
                         h('button', { type: 'button', onClick: () => setPendingDeleteService(s), className: 'text-red-500' }, '刪除')
                       ))
                 )
