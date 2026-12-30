@@ -140,7 +140,7 @@
     const STORAGE_KEY = 'one_beauty_salon_v1';
     const SESSION_USER_KEY = 'one_beauty_salon_user_id_v1';
     const BACKUP_KEY = 'one_beauty_salon_backup_v1';
-    const DATA_FIELDS = ['employees', 'services', 'categories', 'customers', 'topupPlans', 'appointments', 'checkouts', 'daysOff', 'ledger', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates', 'deletedIds'];
+    const DATA_FIELDS = ['employees', 'services', 'categories', 'customers', 'topupPlans', 'appointments', 'checkouts', 'daysOff', 'ledger', 'walletTxns', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates', 'partnerSettings', 'deletedIds'];
     const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
     const clampNum = (v, min, max) => {
       const n = Number(v);
@@ -217,6 +217,29 @@
       if (!Number.isFinite(n)) return 60;
       return Math.min(720, Math.max(0, Math.round(n)));
     };
+    // 合夥分紅設定正規化：percents 以 employeeId 為鍵（0-100，缺失時計算端預設 50），
+    // floralNetByMonth 以 YYYY-MM 為鍵（可負數）。舊備份無此欄位時以空物件相容，
+    // 不產生 undefined，canonical 兩側一致不觸發同步迴圈。
+    function normalizePartnerSettings(v) {
+      const src = isPlainObject(v) ? v : {};
+      const percents = {};
+      if (isPlainObject(src.percents)) {
+        Object.keys(src.percents).forEach((id) => {
+          const key = strField(id);
+          const n = Number(src.percents[id]);
+          if (key && Number.isFinite(n)) percents[key] = clampNum(n, 0, 100);
+        });
+      }
+      const floralNetByMonth = {};
+      if (isPlainObject(src.floralNetByMonth)) {
+        Object.keys(src.floralNetByMonth).forEach((m) => {
+          if (!/^\d{4}-\d{2}$/.test(m)) return;
+          const n = Number(src.floralNetByMonth[m]);
+          if (Number.isFinite(n)) floralNetByMonth[m] = Math.round(n);
+        });
+      }
+      return { percents, floralNetByMonth };
+    }
     function sanitizeItems(items) {
       if (!Array.isArray(items)) return [];
       return items.filter(isPlainObject).map((it) => {
@@ -280,6 +303,15 @@
       } else if (field === 'ledger') {
         r.date = strField(r.date); r.category = strField(r.category); r.notes = strField(r.notes);
         r.type = r.type === 'income' ? 'income' : 'expense'; r.amount = numField(r.amount);
+      } else if (field === 'walletTxns') {
+        r.date = strField(r.date); r.customerId = strField(r.customerId); r.customerName = strField(r.customerName);
+        r.type = ['topup', 'adjust', 'spend', 'refund'].includes(strField(r.type)) ? strField(r.type) : 'topup';
+        r.amount = numField(r.amount); r.bonus = Math.max(0, numField(r.bonus));
+        r.total = r.total === undefined ? r.amount + r.bonus : numField(r.total);
+        r.balanceAfter = (r.balanceAfter === undefined || r.balanceAfter === null || r.balanceAfter === '') ? null : numField(r.balanceAfter);
+        r.checkoutId = strField(r.checkoutId); r.note = strField(r.note);
+        r.planLabel = strField(r.planLabel);
+        r.createdAt = strField(r.createdAt); r.updatedAt = strField(r.updatedAt);
       }
       return r;
     }
@@ -306,7 +338,7 @@
           out[k] = Array.isArray(v) ? v.map(strField).filter(Boolean) : [];
         } else if (k === 'deletedIds') {
           out[k] = normalizeDeletedIds(v);
-        } else if (k === 'promo' || k === 'storeBonus' || k === 'personalBonus' || k === 'lineTemplates') {
+        } else if (k === 'promo' || k === 'storeBonus' || k === 'personalBonus' || k === 'lineTemplates' || k === 'partnerSettings') {
           if (!isPlainObject(v)) return;
           const o = stripUndefined(v);
           if (k === 'promo') { o.enabled = Boolean(o.enabled); o.name = strField(o.name); o.startDate = strField(o.startDate); o.endDate = strField(o.endDate); o.rate = clampNum(o.rate, 0, 100); }
@@ -317,7 +349,7 @@
             o.extraStep = Math.max(0, numField(o.extraStep)); o.extraBonus = Math.max(0, numField(o.extraBonus));
           }
           if (k === 'lineTemplates') { o.remind = strField(o.remind); o.balance = strField(o.balance); }
-          out[k] = o;
+          out[k] = k === 'partnerSettings' ? normalizePartnerSettings(o) : o;
         } else {
           out[k] = Array.isArray(v) ? v.map((rec) => sanitizeRecord(k, rec)).filter(Boolean) : [];
         }
@@ -331,8 +363,8 @@
       } catch (_) {}
       return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
     }
-    const COLLECTION_FIELDS = ['customers', 'appointments', 'checkouts', 'daysOff', 'ledger'];
-    const SETTING_FIELDS = ['employees', 'services', 'categories', 'topupPlans', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates'];
+    const COLLECTION_FIELDS = ['customers', 'appointments', 'checkouts', 'daysOff', 'ledger', 'walletTxns'];
+    const SETTING_FIELDS = ['employees', 'services', 'categories', 'topupPlans', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates', 'partnerSettings'];
     function tombstoneSet(list) {
       return new Set(normalizeDeletedIds(list).map((x) => x.id));
     }
@@ -523,6 +555,58 @@
         itemTotalCount: itemStats.reduce((sum, i) => sum + i.count, 0),
       };
     }
+    // LINE Pay 手續費率（僅報表呈現，不影響結帳金額與設計師業績/抽成）；其他付款方式不計手續費。
+    const LINE_PAY_FEE_RATE = 0.03;
+    function calcLinePayFee(linePayAmount) {
+      const gross = Math.max(0, Number(linePayAmount || 0) || 0);
+      const fee = Math.round(gross * LINE_PAY_FEE_RATE);
+      return { gross, fee, net: gross - fee };
+    }
+    // 收入與支出結餘（管理員專用）：
+    // 服務收入(折扣前 subtotal 合計－算設計師的自訂折扣)+額外收入-支出-刷卡手續費(LINE Pay 3%)
+    // -儲值贈送金額-LINE點數扣款-評論折100-優惠折抵(算公司)-薪資抽成=結餘。
+    // 折抵優惠三項皆為公司承擔；算設計師的折扣已先從服務收入扣除（已反映在設計師業績/抽成），
+    // 故折扣只扣一次，結餘與實際收款(total 合計)為基準的公式一致。
+    function checkoutDiscountTotal(c) {
+      return (Number(c?.lineDiscountAmount || 0) || 0) + (Number(c?.googleDiscountAmount || 0) || 0) + (Number(c?.customDiscountAmount || 0) || 0);
+    }
+    function checkoutGrossAmount(c) {
+      // 舊紀錄無 subtotal 時以 total+折扣合計推算折扣前金額。
+      if (c && c.subtotal !== undefined && c.subtotal !== null && Number.isFinite(Number(c.subtotal))) return Number(c.subtotal) || 0;
+      return (Number(c?.total || 0) || 0) + checkoutDiscountTotal(c);
+    }
+    function calcIncomeExpenseSummary(checkoutList, ledger, month, linePayFeeAmount, walletBonusAmount, payrollList) {
+      const list = Array.isArray(checkoutList) ? checkoutList : [];
+      const discountDesigner = list.reduce((sum, c) => sum + (c?.customDiscountBearer === 'designer' ? (Number(c?.customDiscountAmount || 0) || 0) : 0), 0);
+      const serviceIncome = list.reduce((sum, c) => sum + checkoutGrossAmount(c), 0) - discountDesigner;
+      const linePointDiscount = list.reduce((sum, c) => sum + (Number(c?.lineDiscountAmount || 0) || 0), 0);
+      const reviewDiscount = list.reduce((sum, c) => sum + (Number(c?.googleDiscountAmount || 0) || 0), 0);
+      const customDiscountCompany = list.reduce((sum, c) => sum + (c?.customDiscountBearer !== 'designer' ? (Number(c?.customDiscountAmount || 0) || 0) : 0), 0);
+      const rows = (Array.isArray(ledger) ? ledger : []).filter((l) => (l.date || '').startsWith(month));
+      const extraIncome = rows.filter((l) => l.type === 'income').reduce((sum, l) => sum + (Number(l.amount || 0) || 0), 0);
+      const expense = rows.filter((l) => l.type === 'expense').reduce((sum, l) => sum + (Number(l.amount || 0) || 0), 0);
+      const payrollTotal = (Array.isArray(payrollList) ? payrollList : []).reduce((sum, x) => sum + (Number(x.totalPay || 0) || 0), 0);
+      const fee = Number(linePayFeeAmount || 0) || 0;
+      const walletBonus = Math.max(0, Number(walletBonusAmount || 0) || 0);
+      const balance = serviceIncome + extraIncome - expense - fee - walletBonus - linePointDiscount - reviewDiscount - customDiscountCompany - payrollTotal;
+      return { serviceIncome, extraIncome, expense, linePayFee: fee, walletBonus, linePointDiscount, reviewDiscount, customDiscountCompany, payrollTotal, balance };
+    }
+    // 合夥分紅：分紅＝（結餘/淨利潤＋花藝淨利潤）×個人%。
+    // 個人% 未設定或無效時預設 50；合計≠100 僅提醒，仍照填寫計算；負數照公式（虧損分攤）。
+    function calcPartnerDividends(balance, floralNet, admins, percents) {
+      const bal = Number(balance || 0) || 0;
+      const floral = Number(floralNet || 0) || 0;
+      const distributable = bal + floral;
+      const pctMap = isPlainObject(percents) ? percents : {};
+      const rows = (Array.isArray(admins) ? admins : []).map((a) => {
+        const raw = pctMap[a.id];
+        const n = Number(raw);
+        const percent = (raw === undefined || raw === null || raw === '' || !Number.isFinite(n)) ? 50 : clampNum(n, 0, 100);
+        return { id: a.id, name: a.name, percent, dividend: Math.round(distributable * percent / 100) };
+      });
+      const percentTotal = rows.reduce((sum, r) => sum + r.percent, 0);
+      return { distributable, floralNet: floral, rows, percentTotal, percentOk: Math.abs(percentTotal - 100) < 0.001 };
+    }
     function calcPaymentTotals(list) {
       return (Array.isArray(list) ? list : []).reduce(
         (acc, c) => ({
@@ -534,6 +618,49 @@
         }),
         { cash: 0, linePay: 0, jko: 0, transfer: 0, wallet: 0 }
       );
+    }
+    // 儲值異動紀錄：amount 為帶正負的餘額異動額（topup=實收、spend=負扣款、refund/adjust=退回或增減）；
+    // bonus 僅 topup 有贈送金；total=實際入帳/異動總額（topup 為實收+贈送，其餘等於 amount）。
+    function makeWalletTxn({ customerId, customerName, amount, bonus, type, planLabel, date, balanceAfter, checkoutId, note }) {
+      const amt = Number(amount || 0) || 0;
+      const bon = Math.max(0, Number(bonus || 0) || 0);
+      const nowIso = new Date().toISOString();
+      const t = ['topup', 'adjust', 'spend', 'refund'].includes(type) ? type : 'topup';
+      return {
+        id: newId('wtx'),
+        date: date || todayStr(),
+        customerId: customerId ? String(customerId) : '',
+        customerName: customerName ? String(customerName) : '',
+        type: t,
+        amount: amt,
+        bonus: t === 'topup' ? bon : 0,
+        total: t === 'topup' ? amt + bon : amt,
+        balanceAfter: (balanceAfter === undefined || balanceAfter === null || !Number.isFinite(Number(balanceAfter))) ? null : Number(balanceAfter),
+        checkoutId: checkoutId ? String(checkoutId) : '',
+        note: note ? String(note) : '',
+        planLabel: planLabel ? String(planLabel) : '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+    }
+    const WALLET_TXN_LABELS = { topup: '儲值', spend: '扣儲值', refund: '退回儲值', adjust: '手動調整' };
+    // 顧客儲值明細：以 customerId 為主；舊紀錄無 customerId 時以姓名比對（同名顧客不會誤串有 id 的紀錄）。
+    function walletTxnsForCustomer(walletTxns, customer) {
+      if (!customer) return [];
+      const cid = customer.id ? String(customer.id) : '';
+      const cname = String(customer.name || '').trim();
+      return (Array.isArray(walletTxns) ? walletTxns : [])
+        .filter((t) => t && ((cid && t.customerId && String(t.customerId) === cid) || (!t.customerId && cname && String(t.customerName || '').trim() === cname)))
+        .slice()
+        .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    }
+    // 儲值月統計：只計 type='topup' 的方案儲值（舊紀錄無 type 視為 topup），扣款/退回/調整不混入贈送統計。
+    function calcWalletTxnStats(walletTxns, month) {
+      const list = (Array.isArray(walletTxns) ? walletTxns : []).filter((t) => t && (t.type === 'topup' || !t.type) && typeof t.date === 'string' && t.date.startsWith(month));
+      const amountTotal = list.reduce((s, t) => s + (Number(t.amount || 0) || 0), 0);
+      const bonusTotal = list.reduce((s, t) => s + Math.max(0, Number(t.bonus || 0) || 0), 0);
+      const totalCredited = list.reduce((s, t) => s + (t.total === undefined ? (Number(t.amount || 0) || 0) + Math.max(0, Number(t.bonus || 0) || 0) : (Number(t.total || 0) || 0)), 0);
+      return { count: list.length, amountTotal, bonusTotal, totalCredited };
     }
     function saveLocalBackup(payload, reason) {
       try {
@@ -651,6 +778,7 @@
       { id: 'tp_2', amount: 5000, bonus: 600 },
       { id: 'tp_3', amount: 10000, bonus: 1500 },
     ];
+    const DEFAULT_PARTNER_SETTINGS = { percents: {}, floralNetByMonth: {} };
     const DEFAULT_PROMO = { enabled: false, name: '過年檔期 6 抽', startDate: '2026-01-20', endDate: '2026-02-05', rate: 60 };
     const DEFAULT_STORE_BONUS = { enabled: true, threshold: 100000, bonusRate: 5 };
     const DEFAULT_PERSONAL_BONUS = {
@@ -720,6 +848,7 @@
         storeBonus: DEFAULT_STORE_BONUS,
         personalBonus: DEFAULT_PERSONAL_BONUS,
         lineTemplates: DEFAULT_LINE_TEMPLATES,
+        partnerSettings: DEFAULT_PARTNER_SETTINGS,
       };
       const out = {};
       DATA_FIELDS.forEach((field) => {
@@ -734,6 +863,7 @@
           if (field === 'personalBonus' && !Array.isArray(out[field].tiers)) {
             out[field] = { ...out[field], tiers: DEFAULT_PERSONAL_BONUS.tiers };
           }
+          if (field === 'partnerSettings') out[field] = normalizePartnerSettings(out[field]);
           return;
         }
         let v = Array.isArray(d[field]) ? d[field] : null;
@@ -2040,7 +2170,7 @@
       );
     }
 
-    function CheckoutView({ date, setDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, lineTemplates, isAdmin, onDone }) {
+    function CheckoutView({ date, setDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, walletTxns, setWalletTxns, lineTemplates, isAdmin, onDone }) {
       const [customerName, setCustomerName] = useState(checkoutApt?.customerName || '');
       const [items, setItems] = useState(() => checkoutApt?.items || []);
       const [lineDiscount, setLineDiscount] = useState(false);
@@ -2058,6 +2188,7 @@
       const [copiedBalanceId, setCopiedBalanceId] = useState(null);
       const [pendingComplete, setPendingComplete] = useState(false);
       const completingRef = useRef(false);
+      const deletedCheckoutIdsRef = useRef(new Set());
       const loadedAptIdRef = useRef(null);
 
       const handleCopyBalance = (c) => {
@@ -2171,7 +2302,9 @@
         };
         setCheckouts((p) => [...p, rec]);
         if (Number(payments.wallet || 0) > 0 && cus) {
-          setCustomers((p) => p.map((c) => (c.id === cus.id ? { ...c, wallet: Math.max(0, Number(c.wallet || 0) - Number(payments.wallet || 0)), updatedAt: new Date().toISOString() } : c)));
+          const spendAmt = Number(payments.wallet || 0);
+          setCustomers((p) => p.map((c) => (c.id === cus.id ? { ...c, wallet: Math.max(0, Number(c.wallet || 0) - spendAmt), updatedAt: new Date().toISOString() } : c)));
+          setWalletTxns((p) => [...p, makeWalletTxn({ customerId: cus.id, customerName: cus.name, amount: -spendAmt, type: 'spend', date, balanceAfter: Math.max(0, Number(cus.wallet || 0) - spendAmt), checkoutId: rec.id, note: `結帳扣款：${items.map((i) => itemLabel(i)).filter(Boolean).join('、')}` })]);
         }
         if (checkoutApt?.id) {
           setAppointments((p) => p.map((a) => (a.id === checkoutApt.id ? { ...a, status: 'completed', updatedAt: new Date().toISOString() } : a)));
@@ -2184,6 +2317,8 @@
       };
 
       const payTotals = calcPaymentTotals(dayCheckouts);
+      const dayLinePay = calcLinePayFee(payTotals.linePay);
+      const dayTotalRev = dayCheckouts.reduce((s, c) => s + Number(c.total || 0), 0);
 
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-3 rounded-2xl border border-[#e6dcd0] flex justify-between items-center' },
@@ -2284,7 +2419,9 @@
               h('span', null, `LINE Pay $${payTotals.linePay}`),
               h('span', null, `街口 $${payTotals.jko}`),
               h('span', null, `轉帳 $${payTotals.transfer}`),
-              h('span', null, `儲值 $${payTotals.wallet}`)
+              h('span', null, `儲值 $${payTotals.wallet}`),
+              h('span', { className: 'text-red-600' }, `LINE Pay 手續費（3%）-$${dayLinePay.fee}`),
+              h('span', { className: 'font-black text-[#8c6b4f]' }, `當日實收（扣手續費）$${dayTotalRev - dayLinePay.fee}`)
             )
           ),
           dayCheckouts.map((c) => h('div', { key: c.id, className: 'p-3 rounded-xl bg-[#fcfaf7] border flex flex-wrap justify-between items-center gap-2' },
@@ -2326,16 +2463,18 @@
           onCancel: () => setPendingDeleteCheckout(null),
           onConfirm: () => {
             const c = pendingDeleteCheckout;
+            if (deletedCheckoutIdsRef.current.has(c.id)) { setPendingDeleteCheckout(null); return; }
+            deletedCheckoutIdsRef.current.add(c.id);
             setCheckouts((p) => p.filter((x) => x.id !== c.id));
             if (c.appointmentId) setAppointments((p) => p.map((a) => (a.id === c.appointmentId ? { ...a, status: 'scheduled', updatedAt: new Date().toISOString() } : a)));
             const walletRefund = Number(c.payments?.wallet || 0);
-            if (walletRefund > 0) setCustomers((p) => {
-              let refunded = false;
-              return p.map((cus) => {
-                if (!refunded && cus.name === c.customerName) { refunded = true; return { ...cus, wallet: Number(cus.wallet || 0) + walletRefund, updatedAt: new Date().toISOString() }; }
-                return cus;
-              });
-            });
+            if (walletRefund > 0) {
+              const target = customers.find((cus) => cus.name === c.customerName);
+              if (target) {
+                setCustomers((p) => p.map((cus) => (cus.id === target.id ? { ...cus, wallet: Number(cus.wallet || 0) + walletRefund, updatedAt: new Date().toISOString() } : cus)));
+                setWalletTxns((p) => [...p, makeWalletTxn({ customerId: target.id, customerName: target.name, amount: walletRefund, type: 'refund', balanceAfter: Number(target.wallet || 0) + walletRefund, checkoutId: c.id, note: '刪除結帳退回儲值' })]);
+              }
+            }
             setPendingDeleteCheckout(null);
           },
         }),
@@ -2386,16 +2525,11 @@
             if (result.error) { setToastMsg(result.error); setPendingAdjust(null); return; }
             setCheckouts((prev) => prev.map((chk) => (chk.id === adj.checkout.id ? result.checkout : chk)));
             if (result.walletRefund > 0) {
-              setCustomers((prev) => {
-                let refunded = false;
-                return prev.map((cus) => {
-                  if (!refunded && cus.name === adj.checkout.customerName) {
-                    refunded = true;
-                    return { ...cus, wallet: Number(cus.wallet || 0) + result.walletRefund, updatedAt: new Date().toISOString() };
-                  }
-                  return cus;
-                });
-              });
+              const target = customers.find((cus) => cus.name === adj.checkout.customerName);
+              if (target) {
+                setCustomers((prev) => prev.map((cus) => (cus.id === target.id ? { ...cus, wallet: Number(cus.wallet || 0) + result.walletRefund, updatedAt: new Date().toISOString() } : cus)));
+                setWalletTxns((p) => [...p, makeWalletTxn({ customerId: target.id, customerName: target.name, amount: result.walletRefund, type: 'refund', balanceAfter: Number(target.wallet || 0) + result.walletRefund, checkoutId: adj.checkout.id, note: `退款退回儲值${adj.reason ? `（${adj.reason}）` : ''}` })]);
+              }
             }
             setPendingAdjust(null);
             setAdjustModal(null);
@@ -2404,12 +2538,40 @@
       );
     }
 
-    function CustomersView({ customers, setCustomers, checkouts, employees }) {
+    function WalletHistoryModal({ customer, walletTxns, onClose }) {
+      const records = walletTxnsForCustomer(walletTxns, customer);
+      return h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+        h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-lg max-h-[85vh] overflow-y-auto space-y-3 text-xs font-bold' },
+          h('div', { className: 'flex justify-between items-center border-b pb-2' },
+            h('div', { className: 'font-black text-sm' }, `儲值明細 — ${customer.name}`),
+            h('button', { type: 'button', onClick: onClose }, '✕')),
+          h('div', { className: 'flex justify-between p-2.5 rounded-xl bg-[#faf6f0]' }, h('span', null, '目前儲值餘額'), h('span', { className: 'text-emerald-700 font-black text-sm' }, `$${Number(customer.wallet || 0).toLocaleString()}`)),
+          records.length === 0
+            ? h('div', { className: 'py-8 text-center text-[#9c826b]' }, '尚無儲值紀錄（自 2026-12-30 版起記錄）')
+            : records.map((t) => {
+                const delta = t.total === undefined ? (Number(t.amount || 0) || 0) + Math.max(0, Number(t.bonus || 0) || 0) : (Number(t.total || 0) || 0);
+                const label = WALLET_TXN_LABELS[t.type] || '儲值';
+                return h('div', { key: t.id, className: 'p-3 rounded-xl border bg-[#fcfaf7] space-y-1' },
+                  h('div', { className: 'flex justify-between items-center' },
+                    h('span', null, `${t.date || ''} · ${label}`),
+                    h('span', { className: delta >= 0 ? 'text-emerald-700 font-black text-sm' : 'text-red-600 font-black text-sm' }, `${delta >= 0 ? '+' : '-'}$${Math.abs(delta).toLocaleString()}`)),
+                  (t.type === 'topup' || !t.type) && h('div', { className: 'text-[11px] text-[#6e5540]' }, `實收 $${Number(t.amount || 0).toLocaleString()}${Number(t.bonus || 0) > 0 ? ` · 贈送 $${Number(t.bonus).toLocaleString()}` : ''}${t.planLabel ? ` · ${t.planLabel}` : ''}`),
+                  t.note && h('div', { className: 'text-[11px] text-[#8c6b4f]' }, t.note),
+                  h('div', { className: 'text-[11px] text-[#9c826b]' }, `異動後餘額：${t.balanceAfter === null || t.balanceAfter === undefined ? '—' : `$${Number(t.balanceAfter).toLocaleString()}`}`)
+                );
+              }),
+          h('button', { type: 'button', onClick: onClose, className: 'w-full py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '關閉')
+        )
+      );
+    }
+
+    function CustomersView({ customers, setCustomers, checkouts, employees, walletTxns }) {
       const [query, setQuery] = useState('');
       const [newName, setNewName] = useState('');
       const [newPhone, setNewPhone] = useState('');
       const [editing, setEditing] = useState(null);
       const [historyCustomer, setHistoryCustomer] = useState(null);
+      const [walletHistoryCustomer, setWalletHistoryCustomer] = useState(null);
       const [pendingDelete, setPendingDelete] = useState(null);
       const list = customers.filter((c) => c.name.includes(query.trim()) || (c.phone || '').includes(query.trim()) || (c.notes || '').includes(query.trim()));
       return h('div', { className: 'space-y-4 text-xs font-bold' },
@@ -2432,6 +2594,7 @@
             ),
             h('div', { className: 'flex gap-2' },
               h('button', { type: 'button', onClick: () => setHistoryCustomer(c), className: 'px-3 py-1.5 rounded-xl bg-[#e8f0fe] text-[#3b5998] font-black' }, '消費紀錄'),
+              h('button', { type: 'button', onClick: () => setWalletHistoryCustomer(c), className: 'px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 font-black' }, '儲值明細'),
               h('button', { type: 'button', onClick: () => setEditing({ ...c }), className: 'px-3 py-1.5 rounded-xl border' }, '編輯'),
               h('button', { type: 'button', onClick: () => setPendingDelete(c), className: 'px-3 py-1.5 rounded-xl bg-red-50 text-red-600 font-black' }, '刪除')
             )
@@ -2449,7 +2612,7 @@
             h('div', { className: 'font-black text-sm' }, '編輯顧客資料'),
             h('input', { value: editing.name, onChange: (e) => setEditing({ ...editing, name: e.target.value }), className: 'w-full border rounded-xl px-3 py-2' }),
             h('input', { value: editing.phone || '', onChange: (e) => setEditing({ ...editing, phone: e.target.value }), className: 'w-full border rounded-xl px-3 py-2' }),
-            h('div', { className: 'p-2.5 rounded-xl bg-[#faf6f0] flex justify-between' }, h('span', null, '儲值餘額（唯讀）'), h('span', { className: 'text-[#8c6b4f] font-black' }, `$${editing.wallet || 0}`)),
+            h('div', { className: 'p-2.5 rounded-xl bg-[#faf6f0] flex justify-between items-center' }, h('span', null, '儲值餘額（唯讀）'), h('span', { className: 'flex items-center gap-2' }, h('span', { className: 'text-[#8c6b4f] font-black' }, `$${editing.wallet || 0}`), h('button', { type: 'button', onClick: () => { const c = customers.find((x) => x.id === editing.id) || editing; setEditing(null); setWalletHistoryCustomer(c); }, className: 'text-[10px] text-emerald-700 underline' }, '看明細'))),
             h('input', { value: editing.notes || '', onChange: (e) => setEditing({ ...editing, notes: e.target.value }), placeholder: '備註', className: 'w-full border rounded-xl px-3 py-2' }),
             h('div', { className: 'flex gap-2' },
               h('button', { type: 'button', onClick: () => setEditing(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
@@ -2457,6 +2620,7 @@
             )
           )
         ),
+        walletHistoryCustomer && h(WalletHistoryModal, { customer: customers.find((x) => x.id === walletHistoryCustomer.id) || walletHistoryCustomer, walletTxns, onClose: () => setWalletHistoryCustomer(null) }),
         historyCustomer && (() => {
           const records = checkouts.filter((chk) => chk.customerName === historyCustomer.name).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
           return h('div', { className: 'fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
@@ -2478,7 +2642,7 @@
       );
     }
 
-    function WalletView({ customers, setCustomers, topupPlans, setTopupPlans, isAdmin }) {
+    function WalletView({ customers, setCustomers, topupPlans, setTopupPlans, walletTxns, setWalletTxns, isAdmin }) {
       const [query, setQuery] = useState('');
       const [pending, setPending] = useState(null);
       const [pendingDeletePlan, setPendingDeletePlan] = useState(null);
@@ -2489,21 +2653,31 @@
       const [newCusPhone, setNewCusPhone] = useState('');
       const [newCusWallet, setNewCusWallet] = useState('');
       const [filterMode, setFilterMode] = useState('withBalance');
+      const [walletHistoryCustomer, setWalletHistoryCustomer] = useState(null);
       const withBalance = customers.filter((c) => Number(c.wallet || 0) > 0);
       const totalWallet = withBalance.reduce((s, c) => s + Number(c.wallet || 0), 0);
+      const monthWalletStats = calcWalletTxnStats(walletTxns, currentMonthStr());
       const baseList = filterMode === 'withBalance'
         ? [...withBalance].sort((a, b) => Number(b.wallet || 0) - Number(a.wallet || 0))
         : customers;
       const list = baseList.filter((c) => c.name.includes(query.trim()) || (c.phone || '').includes(query.trim()));
       const topupGuardRef = useRef(false);
-      const doAddCustomerAndTopup = ({ name, phone, initWallet, existingId }) => {
+      const doAddCustomerAndTopup = ({ name, phone, initWallet, existingId, existingWallet }) => {
         if (topupGuardRef.current) return;
         topupGuardRef.current = true;
         setTimeout(() => { topupGuardRef.current = false; }, 800);
         if (existingId) {
-          if (initWallet > 0) setCustomers((p) => p.map((c) => (c.id === existingId ? { ...c, wallet: Number(c.wallet || 0) + initWallet, updatedAt: new Date().toISOString() } : c)));
+          if (initWallet > 0) {
+            setCustomers((p) => p.map((c) => (c.id === existingId ? { ...c, wallet: Number(c.wallet || 0) + initWallet, updatedAt: new Date().toISOString() } : c)));
+            // 手動入帳記 adjust（bonus=0），不混入方案儲值贈送統計。
+            setWalletTxns((p) => [...p, makeWalletTxn({ customerId: existingId, customerName: name, amount: initWallet, bonus: 0, type: 'adjust', planLabel: '手動入帳', balanceAfter: Number(existingWallet || 0) + initWallet, note: '手動入帳' })]);
+          }
         } else {
-          setCustomers((p) => [...p, { id: newId('cus'), name, phone, wallet: initWallet, notes: '', updatedAt: new Date().toISOString() }]);
+          const newCustomerId = newId('cus');
+          setCustomers((p) => [...p, { id: newCustomerId, name, phone, wallet: initWallet, notes: '', updatedAt: new Date().toISOString() }]);
+          if (initWallet > 0) {
+            setWalletTxns((p) => [...p, makeWalletTxn({ customerId: newCustomerId, customerName: name, amount: initWallet, bonus: 0, type: 'adjust', planLabel: '新增客戶初始儲值', balanceAfter: initWallet, note: '新增客戶初始儲值' })]);
+          }
         }
         setNewCusName(''); setNewCusPhone(''); setNewCusWallet('');
         setPendingAddTopup(null);
@@ -2524,11 +2698,17 @@
             h('div', { className: 'text-[#9c826b]' }, '目前有儲值的客戶'),
             h('div', { className: 'text-lg font-black text-[#8c6b4f]' }, `${withBalance.length} 位`)
           ),
+          h('div', { className: 'text-center' },
+            h('div', { className: 'text-[#9c826b]' }, '本月贈送金額'),
+            h('div', { className: 'text-lg font-black text-[#8c6b4f]' }, `$${monthWalletStats.bonusTotal.toLocaleString()}`),
+            h('div', { className: 'text-[10px] text-[#9c826b]' }, `本月儲值 ${monthWalletStats.count} 筆 · 實收 $${monthWalletStats.amountTotal.toLocaleString()}`)
+          ),
           h('div', { className: 'text-right' },
             h('div', { className: 'text-[#9c826b]' }, '儲值總餘額'),
             h('div', { className: 'text-lg font-black text-emerald-700' }, `$${totalWallet.toLocaleString()}`)
           )
         ),
+        h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed px-1' }, '儲值贈送統計自本版上線後開始記錄，過去儲值的贈送金額無紀錄，無法回溯。'),
         isAdmin && h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
           h('div', { className: 'font-black text-sm' }, '儲值方案設定（儲多少送多少）'),
           h('div', { className: 'flex flex-wrap gap-2' },
@@ -2560,9 +2740,10 @@
             : '找不到符合的顧客，請確認搜尋關鍵字或切換到「全部顧客」。'
         ),
         list.map((c) => h('div', { key: c.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
-          h('div', { className: 'flex justify-between items-center' }, h('div', { className: 'font-black text-sm' }, `${c.name}（${c.phone || '無電話'}）`), h('div', { className: 'text-emerald-700 font-black text-base' }, `$${c.wallet || 0}`)),
+          h('div', { className: 'flex justify-between items-center' }, h('div', { className: 'font-black text-sm' }, `${c.name}（${c.phone || '無電話'}）`), h('div', { className: 'flex items-center gap-2' }, h('button', { type: 'button', onClick: () => setWalletHistoryCustomer(c), className: 'px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 text-[10px] font-black' }, '明細'), h('div', { className: 'text-emerald-700 font-black text-base' }, `$${c.wallet || 0}`))),
           h('div', { className: 'flex flex-wrap gap-2' }, topupPlans.map((tp) => h('button', { key: tp.id, type: 'button', onClick: () => setPending({ customer: c, plan: tp }), className: 'px-3 py-1.5 rounded-xl bg-[#faf6f0] border hover:bg-[#f0e8de]' }, `儲 $${tp.amount} 送 $${tp.bonus}`)))
         )),
+        walletHistoryCustomer && h(WalletHistoryModal, { customer: customers.find((x) => x.id === walletHistoryCustomer.id) || walletHistoryCustomer, walletTxns, onClose: () => setWalletHistoryCustomer(null) }),
         pendingDeletePlan && h(ConfirmModal, {
           title: `確定刪除儲值方案「儲 $${pendingDeletePlan.amount} 送 $${pendingDeletePlan.bonus}」？`,
           desc: '刪除後不會影響顧客既有的儲值餘額。',
@@ -2583,7 +2764,7 @@
             h('div', { className: 'text-[11px] text-[#9c826b] text-center' }, `目前餘額 $${pending.customer.wallet || 0}，儲值後將變為 $${Number(pending.customer.wallet || 0) + Number(pending.plan.amount || 0) + Number(pending.plan.bonus || 0)}。請確認顧客與方案正確。`),
             h('div', { className: 'flex gap-2' },
               h('button', { type: 'button', onClick: () => setPending(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
-              h('button', { type: 'button', onClick: () => { if (topupGuardRef.current) return; topupGuardRef.current = true; const add = Number(pending.plan.amount || 0) + Number(pending.plan.bonus || 0); setCustomers((p) => p.map((c) => (c.id === pending.customer.id ? { ...c, wallet: Number(c.wallet || 0) + add, updatedAt: new Date().toISOString() } : c))); setPending(null); setTimeout(() => { topupGuardRef.current = false; }, 800); }, className: 'flex-1 py-2 rounded-xl bg-emerald-600 text-white font-black' }, '確定儲值')
+              h('button', { type: 'button', onClick: () => { if (topupGuardRef.current) return; topupGuardRef.current = true; const amt = Number(pending.plan.amount || 0); const bon = Math.max(0, Number(pending.plan.bonus || 0)); const add = amt + bon; setCustomers((p) => p.map((c) => (c.id === pending.customer.id ? { ...c, wallet: Number(c.wallet || 0) + add, updatedAt: new Date().toISOString() } : c))); setWalletTxns((p) => [...p, makeWalletTxn({ customerId: pending.customer.id, customerName: pending.customer.name, amount: amt, bonus: bon, type: 'topup', planLabel: `儲 $${amt} 送 $${bon}`, balanceAfter: Number(pending.customer.wallet || 0) + add, note: `方案儲值 儲 $${amt} 送 $${bon}` })]); setPending(null); setTimeout(() => { topupGuardRef.current = false; }, 800); }, className: 'flex-1 py-2 rounded-xl bg-emerald-600 text-white font-black' }, '確定儲值')
             )
           )
         )
@@ -2707,41 +2888,66 @@
       );
     }
 
-    function ReportsView({ checkouts }) {
+    function ReportsView({ checkouts, walletTxns, ledger, employees, promo, storeBonus, personalBonus, partnerSettings, setPartnerSettings, isAdmin, onGoLedger }) {
       const [month, setMonth] = useState(currentMonthStr());
       const list = useMemo(() => checkouts.filter((c) => (c.date || '').startsWith(month)), [checkouts, month]);
       const totalRev = list.reduce((s, c) => s + Number(c.total || 0), 0);
+      const grossRev = list.reduce((s, c) => s + checkoutGrossAmount(c), 0);
       const productRev = list.reduce((s, c) => s + (c.items || []).filter((i) => i.isProduct).reduce((x, i) => x + Number(i.price || 0), 0), 0);
       const lineDisc = list.reduce((s, c) => s + Number(c.lineDiscountAmount || 0), 0);
       const googleDisc = list.reduce((s, c) => s + Number(c.googleDiscountAmount || 0), 0);
       const customDiscCompany = list.filter((c) => c.customDiscountBearer !== 'designer').reduce((s, c) => s + Number(c.customDiscountAmount || 0), 0);
       const customDiscDesigner = list.filter((c) => c.customDiscountBearer === 'designer').reduce((s, c) => s + Number(c.customDiscountAmount || 0), 0);
       const payTotals = calcPaymentTotals(list);
+      const linePayFee = calcLinePayFee(payTotals.linePay);
       const stats = calcMonthlyReportStats(checkouts, month);
+      const walletStats = calcWalletTxnStats(walletTxns, month);
+      const payrollList = isAdmin ? (employees || []).filter((e) => e.includeInPayroll !== false).map((e) => ({ id: e.id, name: e.name, totalPay: calcEmpStats(e, list, promo, storeBonus, personalBonus).totalPay })) : [];
+      const incomeExpense = calcIncomeExpenseSummary(list, ledger, month, linePayFee.fee, walletStats.bonusTotal, payrollList);
+      const partnerAdmins = isAdmin ? (employees || []).filter((e) => e.role === 'admin') : [];
+      const partnerCfg = normalizePartnerSettings(partnerSettings);
+      const floralNet = Number(partnerCfg.floralNetByMonth[month] || 0) || 0;
+      const partnerDividend = calcPartnerDividends(incomeExpense.balance, floralNet, partnerAdmins, partnerCfg.percents);
+      // 分紅輸入草稿：離開欄位（或 Enter）才寫入設定，避免逐字同步。
+      const [floralDraft, setFloralDraft] = useState(() => String(floralNet));
+      const [percentDrafts, setPercentDrafts] = useState(() => { const d = {}; partnerDividend.rows.forEach((r) => { d[r.id] = String(r.percent); }); return d; });
+      const partnerAdminIds = partnerAdmins.map((a) => a.id).join(',');
+      useEffect(() => {
+        setFloralDraft(String(floralNet));
+        const drafts = {};
+        partnerDividend.rows.forEach((r) => { drafts[r.id] = String(r.percent); });
+        setPercentDrafts(drafts);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [month, partnerSettings, partnerAdminIds]);
+      const commitFloralNet = () => {
+        const raw = String(floralDraft).trim();
+        const n = raw === '' ? 0 : Number(raw);
+        if (!Number.isFinite(n)) { setFloralDraft(String(floralNet)); return; }
+        const val = Math.round(n);
+        setFloralDraft(String(val));
+        if (val === floralNet || typeof setPartnerSettings !== 'function') return;
+        setPartnerSettings((prev) => {
+          const cfg = normalizePartnerSettings(prev);
+          return { ...cfg, floralNetByMonth: { ...cfg.floralNetByMonth, [month]: val } };
+        });
+      };
+      const commitPercent = (row) => {
+        const raw = String(percentDrafts[row.id] ?? '').trim();
+        const n = Number(raw);
+        if (raw === '' || !Number.isFinite(n)) { setPercentDrafts((prev) => ({ ...prev, [row.id]: String(row.percent) })); return; }
+        const val = clampNum(n, 0, 100);
+        setPercentDrafts((prev) => ({ ...prev, [row.id]: String(val) }));
+        if (val === row.percent || typeof setPartnerSettings !== 'function') return;
+        setPartnerSettings((prev) => {
+          const cfg = normalizePartnerSettings(prev);
+          return { ...cfg, percents: { ...cfg.percents, [row.id]: val } };
+        });
+      };
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' }, h('span', { className: 'font-black text-sm' }, '營運報表月份'), h('input', { type: 'month', value: month, onChange: (e) => { if (e.target.value) setMonth(e.target.value); }, className: 'rounded-xl border px-3 py-1.5' })),
-        h('div', { className: 'grid grid-cols-2 md:grid-cols-4 gap-3' },
-          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '本月總營收'), h('div', { className: 'text-xl font-black' }, `$${totalRev}`)),
-          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '結帳筆數'), h('div', { className: 'text-xl font-black' }, `${list.length} 筆`)),
-          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '產品銷售額'), h('div', { className: 'text-xl font-black text-blue-600' }, `$${productRev}`)),
-          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '店內淨賺 (40%)'), h('div', { className: 'text-xl font-black text-emerald-600' }, `$${Math.round(productRev * 0.4)}`))
-        ),
-        h('div', { className: 'grid md:grid-cols-2 gap-3' },
-          h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
-            h('div', { className: 'font-black text-sm' }, '付款方式統計'),
-            h('div', { className: 'flex justify-between' }, h('span', null, '現金'), h('span', null, `$${payTotals.cash}`)),
-            h('div', { className: 'flex justify-between' }, h('span', null, 'LINE Pay'), h('span', null, `$${payTotals.linePay}`)),
-            h('div', { className: 'flex justify-between' }, h('span', null, '街口支付'), h('span', null, `$${payTotals.jko}`)),
-            h('div', { className: 'flex justify-between' }, h('span', null, '轉帳'), h('span', null, `$${payTotals.transfer}`)),
-            h('div', { className: 'flex justify-between' }, h('span', null, '儲值扣款'), h('span', null, `$${payTotals.wallet}`))
-          ),
-          h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
-            h('div', { className: 'font-black text-sm' }, '折抵優惠統計'),
-            h('div', { className: 'flex justify-between' }, h('span', null, 'LINE 點數折抵'), h('span', null, `-$${lineDisc}`)),
-            h('div', { className: 'flex justify-between' }, h('span', null, 'Google 評論折抵'), h('span', null, `-$${googleDisc}`)),
-            h('div', { className: 'flex justify-between' }, h('span', null, '自訂折扣（算公司）'), h('span', null, `-$${customDiscCompany}`)),
-            h('div', { className: 'flex justify-between' }, h('span', null, '自訂折扣（算設計師）'), h('span', null, `-$${customDiscDesigner}`))
-          )
+        h('div', { className: 'grid grid-cols-2 gap-3' },
+          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '本月總營收（折抵前）'), h('div', { className: 'text-xl font-black' }, `$${grossRev}`), h('div', { className: 'text-[11px] text-[#9c826b] mt-0.5' }, `實際收款（折抵後）$${totalRev}`)),
+          h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '結帳筆數'), h('div', { className: 'text-xl font-black' }, `${list.length} 筆`))
         ),
         h('div', { className: 'grid md:grid-cols-2 gap-3' },
           h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
@@ -2765,6 +2971,86 @@
                 ),
             h('div', { className: 'text-[11px] text-[#9c826b]' }, '次數依數量加總（例如卸甲 ×2 計 2 次），不含業績調整／退款。')
           )
+        ),
+        h('div', { className: 'grid md:grid-cols-2 gap-3' },
+          h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
+            h('div', { className: 'font-black text-sm' }, '付款方式統計'),
+            h('div', { className: 'flex justify-between' }, h('span', null, '現金'), h('span', null, `$${payTotals.cash}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, 'LINE Pay 收款'), h('span', null, `$${linePayFee.gross}`)),
+            h('div', { className: 'flex justify-between pl-3 text-red-600' }, h('span', null, 'LINE Pay 手續費（3%）'), h('span', null, `-$${linePayFee.fee}`)),
+            h('div', { className: 'flex justify-between pl-3 font-black text-[#8c6b4f]' }, h('span', null, 'LINE Pay 實拿'), h('span', null, `$${linePayFee.net}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '街口支付'), h('span', null, `$${payTotals.jko}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '轉帳'), h('span', null, `$${payTotals.transfer}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '儲值扣款'), h('span', null, `$${payTotals.wallet}`)),
+            h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, '手續費率 3% 僅 LINE Pay，現金／街口支付／轉帳／儲值扣款不計手續費；手續費只在報表呈現，不影響結帳金額與設計師業績。')
+          ),
+          h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
+            h('div', { className: 'font-black text-sm' }, '折抵優惠統計'),
+            h('div', { className: 'flex justify-between' }, h('span', null, 'LINE 點數折抵'), h('span', null, `-$${lineDisc}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, 'Google 評論折抵'), h('span', null, `-$${googleDisc}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '自訂折扣（算公司）'), h('span', null, `-$${customDiscCompany}`)),
+            h('div', { className: 'flex justify-between' }, h('span', null, '自訂折扣（算設計師）'), h('span', null, `-$${customDiscDesigner}`))
+          )
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
+          h('div', { className: 'font-black text-sm' }, '儲值統計'),
+          h('div', { className: 'flex justify-between' }, h('span', null, '儲值筆數'), h('span', null, `${walletStats.count} 筆`)),
+          h('div', { className: 'flex justify-between' }, h('span', null, '儲值金額合計（實收）'), h('span', null, `$${walletStats.amountTotal.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between font-black text-[#8c6b4f]' }, h('span', null, '贈送金額合計'), h('span', null, `$${walletStats.bonusTotal.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between pt-1 border-t border-[#e6dcd0]' }, h('span', null, '入帳總額（實收＋贈送）'), h('span', null, `$${walletStats.totalCredited.toLocaleString()}`)),
+          h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, '儲值贈送統計自本版上線後開始記錄，過去儲值的贈送金額無紀錄，無法回溯；手動入帳不計入本統計。')
+        ),
+        h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
+          h('div', { className: 'font-black text-sm' }, '產品（額外收入）'),
+          h('div', { className: 'flex justify-between' }, h('span', null, '產品銷售額'), h('span', null, `$${productRev}`)),
+          h('div', { className: 'flex justify-between font-black text-[#8c6b4f]' }, h('span', null, '店內淨賺（40%）'), h('span', null, `$${Math.round(productRev * 0.4)}`))
+        ),
+        isAdmin && h('div', { className: 'bg-white p-4 rounded-2xl border space-y-1.5' },
+          h('div', { className: 'flex flex-wrap justify-between items-center gap-2' },
+            h('span', { className: 'font-black text-sm' }, `${month} 收入與支出 · 管理員專用`),
+            onGoLedger && h('button', { type: 'button', onClick: onGoLedger, className: 'px-3 py-1.5 rounded-xl bg-[#8c6b4f] text-white font-black' }, '去日記帳新增收支')
+          ),
+          h('div', { className: 'flex justify-between' }, h('span', null, '服務收入（已扣除設計師吸收折扣）'), h('span', null, `$${incomeExpense.serviceIncome.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between text-emerald-700' }, h('span', null, '＋額外收入（日記帳）'), h('span', null, `+$${incomeExpense.extraIncome.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between text-red-600' }, h('span', null, '－支出（日記帳）'), h('span', null, `-$${incomeExpense.expense.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between text-red-600' }, h('span', null, '－刷卡手續費（LINE Pay 3%）'), h('span', null, `-$${incomeExpense.linePayFee.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between text-red-600' }, h('span', null, '－儲值贈送金額'), h('span', null, `-$${incomeExpense.walletBonus.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between text-red-600' }, h('span', null, '－LINE 點數扣款'), h('span', null, `-$${incomeExpense.linePointDiscount.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between text-red-600' }, h('span', null, '－評論折100'), h('span', null, `-$${incomeExpense.reviewDiscount.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between text-red-600' }, h('span', null, '－優惠折抵（算公司）'), h('span', null, `-$${incomeExpense.customDiscountCompany.toLocaleString()}`)),
+          h('div', { className: 'flex justify-between text-red-600' }, h('span', null, '－薪資抽成（預估薪資合計，自動扣）'), h('span', null, `-$${incomeExpense.payrollTotal.toLocaleString()}`)),
+          payrollList.length > 0 && h('div', { className: 'pl-3 space-y-1 text-[11px] text-[#6e5540] border-l-2 border-[#e6dcd0]' },
+            payrollList.map((x) => h('div', { key: x.id, className: 'flex justify-between' }, h('span', null, `${x.name} 預估薪資`), h('span', null, `$${Number(x.totalPay || 0).toLocaleString()}`)))
+          ),
+          h('div', { className: 'flex justify-between items-center pt-2 border-t border-[#e6dcd0]' },
+            h('span', { className: 'font-black text-sm' }, '＝結餘（估算淨利潤）'),
+            h('span', { className: `text-xl font-black ${incomeExpense.balance >= 0 ? 'text-emerald-700' : 'text-red-600'}` }, `$${incomeExpense.balance.toLocaleString()}`)
+          ),
+          h('div', { className: 'pt-2 mt-1 border-t border-[#e6dcd0] space-y-1.5' },
+            h('div', { className: 'font-black text-sm' }, '合夥分紅'),
+            h('div', { className: 'flex flex-wrap justify-between items-center gap-2' },
+              h('span', null, `花藝淨利潤（${month}，手動填寫）`),
+              h('span', { className: 'flex items-center gap-1' }, '$',
+                h('input', { type: 'number', value: floralDraft, onChange: (e) => setFloralDraft(e.target.value), onBlur: commitFloralNet, onKeyDown: (e) => { if (e.key === 'Enter') e.currentTarget.blur(); }, className: 'w-28 rounded-lg border px-2 py-1 text-right', placeholder: '0' })
+              )
+            ),
+            h('div', { className: 'flex justify-between font-black text-[#8c6b4f]' },
+              h('span', null, '可分配總額（結餘＋花藝淨利潤）'),
+              h('span', { className: partnerDividend.distributable >= 0 ? '' : 'text-red-600' }, `$${partnerDividend.distributable.toLocaleString()}`)
+            ),
+            partnerDividend.rows.map((r) => h('div', { key: r.id, className: 'flex flex-wrap justify-between items-center gap-2' },
+              h('span', { className: 'flex items-center gap-1.5' }, `${r.name} 分紅`,
+                h('input', { type: 'number', min: 0, max: 100, value: percentDrafts[r.id] ?? String(r.percent), onChange: (e) => setPercentDrafts((prev) => ({ ...prev, [r.id]: e.target.value })), onBlur: () => commitPercent(r), onKeyDown: (e) => { if (e.key === 'Enter') e.currentTarget.blur(); }, className: 'w-16 rounded-lg border px-2 py-1 text-right' }),
+                '%'
+              ),
+              h('span', { className: `font-black ${r.dividend >= 0 ? 'text-emerald-700' : 'text-red-600'}` }, `$${r.dividend.toLocaleString()}`)
+            )),
+            partnerDividend.rows.length === 0 && h('div', { className: 'text-[#9c826b]' }, '目前沒有管理員，無法計算合夥分紅。'),
+            partnerDividend.rows.length > 0 && !partnerDividend.percentOk && h('div', { className: 'text-red-600 font-black' }, `% 合計不是 100，請確認（目前合計 ${Math.round(partnerDividend.percentTotal * 100) / 100}%）`),
+            partnerDividend.distributable < 0 && h('div', { className: 'text-red-600' }, '可分配總額為負數，分紅為負代表虧損分攤。'),
+            h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, '分紅＝（結餘＋花藝淨利潤）×個人%，四捨五入到元。花藝淨利潤依月份儲存（可填負數），個人% 預設各 50；輸入後離開欄位即儲存。')
+          ),
+          h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, '服務收入已先扣除設計師吸收的折扣（已反映在設計師業績／抽成）；折抵優惠三項（LINE 點數扣款、評論折100、優惠折抵算公司）與刷卡手續費、儲值贈送金額逐列扣除，折扣只扣一次。儲值贈送自記錄版上線後開始統計，過去儲值的贈送金額無紀錄、無法回溯。服務結帳已自動計入營收，請勿在日記帳重複新增；產品已在結帳販售者，也不要再登記為額外收入。房租、水電、材料等支出請在日記帳登記，登記齊全後結餘才接近真正的淨利潤。薪資抽成為業績薪酬的預估薪資（含抽成與獎金），自動扣除。')
         )
       );
     }
@@ -3247,10 +3533,12 @@
       const [checkouts, setCheckouts] = useState(() => (Array.isArray(init?.checkouts) ? init.checkouts : []));
       const [daysOff, setDaysOff] = useState(() => (Array.isArray(init?.daysOff) ? init.daysOff : []));
       const [ledger, setLedger] = useState(() => (Array.isArray(init?.ledger) ? init.ledger : []));
+      const [walletTxns, setWalletTxns] = useState(() => (Array.isArray(init?.walletTxns) ? init.walletTxns : []));
       const [promo, setPromo] = useState(() => ({ ...DEFAULT_PROMO, ...(isPlainObject(init?.promo) ? init.promo : {}) }));
       const [storeBonus, setStoreBonus] = useState(() => ({ ...DEFAULT_STORE_BONUS, ...(isPlainObject(init?.storeBonus) ? init.storeBonus : {}) }));
       const [personalBonus, setPersonalBonus] = useState(() => ({ ...DEFAULT_PERSONAL_BONUS, ...(isPlainObject(init?.personalBonus) ? init.personalBonus : {}), tiers: Array.isArray(init?.personalBonus?.tiers) ? init.personalBonus.tiers : DEFAULT_PERSONAL_BONUS.tiers }));
       const [lineTemplates, setLineTemplates] = useState(() => (init?.lineTemplates ? { ...DEFAULT_LINE_TEMPLATES, ...init.lineTemplates } : DEFAULT_LINE_TEMPLATES));
+      const [partnerSettings, setPartnerSettings] = useState(() => normalizePartnerSettings(init?.partnerSettings));
       const [deletedIds, setDeletedIds] = useState(() => normalizeDeletedIds(init?.deletedIds));
 
       const [currentUser, setCurrentUser] = useState(null);
@@ -3276,7 +3564,7 @@
       const dirtyLocalRef = useRef(false);
       const prevIdsRef = useRef(null);
 
-      const buildPayload = () => ({ employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus, lineTemplates, deletedIds });
+      const buildPayload = () => ({ employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, walletTxns, promo, storeBonus, personalBonus, lineTemplates, partnerSettings, deletedIds });
       payloadRef.current = buildPayload();
 
       const applyData = (raw, options) => {
@@ -3307,6 +3595,7 @@
         setArray('checkouts', setCheckouts, false);
         setArray('daysOff', setDaysOff, false);
         setArray('ledger', setLedger, false);
+        setArray('walletTxns', setWalletTxns, false);
         if (isPlainObject(d.promo)) { next.promo = { ...DEFAULT_PROMO, ...d.promo }; setPromo(next.promo); }
         if (isPlainObject(d.storeBonus)) { next.storeBonus = { ...DEFAULT_STORE_BONUS, ...d.storeBonus }; setStoreBonus(next.storeBonus); }
         if (isPlainObject(d.personalBonus)) {
@@ -3314,6 +3603,7 @@
           setPersonalBonus(next.personalBonus);
         }
         if (isPlainObject(d.lineTemplates)) { next.lineTemplates = { ...DEFAULT_LINE_TEMPLATES, ...d.lineTemplates }; setLineTemplates(next.lineTemplates); }
+        if (isPlainObject(d.partnerSettings)) { next.partnerSettings = normalizePartnerSettings(d.partnerSettings); setPartnerSettings(next.partnerSettings); }
         payloadRef.current = next;
         return next;
       };
@@ -3568,13 +3858,13 @@
         };
         saveTimerRef.current = setTimeout(() => attemptSave(0), 450);
         return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
-      }, [initialLoaded, cloudWriteEnabled, employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, promo, storeBonus, personalBonus, lineTemplates, deletedIds]);
+      }, [initialLoaded, cloudWriteEnabled, employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, walletTxns, promo, storeBonus, personalBonus, lineTemplates, partnerSettings, deletedIds]);
 
       // 刪除自動記錄墓碑：任一紀錄集合少了 id，就把該 id 記入 deletedIds 隨資料同步。
       useEffect(() => {
         if (!initialLoaded) return;
         const current = {};
-        const lists = { customers, appointments, checkouts, daysOff, ledger };
+        const lists = { customers, appointments, checkouts, daysOff, ledger, walletTxns };
         COLLECTION_FIELDS.forEach((field) => {
           current[field] = new Set((lists[field] || []).map((r) => r && r.id).filter(Boolean).map(String));
         });
@@ -3591,7 +3881,7 @@
           }
         }
         prevIdsRef.current = current;
-      }, [initialLoaded, customers, appointments, checkouts, daysOff, ledger]);
+      }, [initialLoaded, customers, appointments, checkouts, daysOff, ledger, walletTxns]);
 
       useEffect(() => {
         const flushLocal = () => {
@@ -3755,13 +4045,13 @@
                 activeTab === 'calendar' && h(PersonalCalendarView, { date: selectedDate, setDate: setSelectedDate, employees: visibleEmployees, appointments, daysOff, currentUser, setDaysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
                 activeTab === 'month' && h(MonthCalendarView, { key: currentUser.id, selectedDate, setSelectedDate, employees: visibleEmployees, allEmployees: employees, appointments, daysOff, setDaysOff, currentUser, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
                 activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, currentUser, setDaysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); }, onCheckout: (a) => { setCheckoutApt(a); setActiveTab('checkout'); } }),
-                activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, lineTemplates, isAdmin, onDone: () => {} }),
-                activeTab === 'customers' && h(CustomersView, { customers, setCustomers, checkouts, employees }),
-                activeTab === 'wallet' && h(WalletView, { customers, setCustomers, topupPlans, setTopupPlans, isAdmin }),
+                activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, walletTxns, setWalletTxns, lineTemplates, isAdmin, onDone: () => {} }),
+                activeTab === 'customers' && h(CustomersView, { customers, setCustomers, checkouts, employees, walletTxns }),
+                activeTab === 'wallet' && h(WalletView, { customers, setCustomers, topupPlans, setTopupPlans, walletTxns, setWalletTxns, isAdmin }),
                 activeTab === 'ledger' && isAdmin && h(LedgerView, { ledger, setLedger }),
                 activeTab === 'payroll' && isAdmin && h(PayrollView, { employees, checkouts, promo, storeBonus, personalBonus }),
                 activeTab === 'myPerformance' && h(MyPerformanceView, { currentUser, checkouts, promo, storeBonus, personalBonus }),
-                activeTab === 'reports' && isAdmin && h(ReportsView, { checkouts }),
+                activeTab === 'reports' && isAdmin && h(ReportsView, { checkouts, walletTxns, ledger, employees, promo, storeBonus, personalBonus, partnerSettings, setPartnerSettings, isAdmin, onGoLedger: () => setActiveTab('ledger') }),
                 activeTab === 'staff' && isAdmin && h(StaffView, { employees, setEmployees, daysOff, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus, currentUserId: currentUser.id }),
                 activeTab === 'settings' && isAdmin && h(SettingsView, { services, setServices, categories, setCategories, topupPlans, setTopupPlans, lineTemplates, setLineTemplates, customers, setCustomers, checkouts, employees, onExportData: exportData, onImportData: importData })
               )
