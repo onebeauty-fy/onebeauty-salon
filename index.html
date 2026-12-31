@@ -291,7 +291,7 @@
         r.price = numField(r.price); r.isDesignated = Boolean(r.isDesignated);
         r.items = sanitizeItems(r.items);
       } else if (field === 'checkouts') {
-        ['date', 'customerName', 'notes', 'customDiscountReason'].forEach((k) => { r[k] = strField(r[k]); });
+        ['date', 'customerName', 'customerId', 'walletPayerId', 'walletPayerName', 'notes', 'customDiscountReason'].forEach((k) => { r[k] = strField(r[k]); });
         ['subtotal', 'total', 'lineDiscountAmount', 'googleDiscountAmount', 'customDiscountAmount', 'originalTotal', 'refundedTotal'].forEach((k) => { if (r[k] !== undefined) r[k] = numField(r[k]); });
         r.items = sanitizeItems(r.items);
         const pay = isPlainObject(r.payments) ? r.payments : {};
@@ -653,6 +653,88 @@
         .filter((t) => t && ((cid && t.customerId && String(t.customerId) === cid) || (!t.customerId && cname && String(t.customerName || '').trim() === cname)))
         .slice()
         .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    }
+    // 結帳是否屬於該顧客：紀錄有 customerId 時以 id 為準（同名不串）；舊紀錄無 id 才以姓名比對。
+    function checkoutBelongsToCustomer(chk, customer) {
+      if (!chk || !customer) return false;
+      const cid = customer.id ? String(customer.id) : '';
+      if (chk.customerId) return Boolean(cid) && String(chk.customerId) === cid;
+      const cname = String(customer.name || '').trim();
+      return Boolean(cname) && String(chk.customerName || '').trim() === cname;
+    }
+    function realCheckoutItems(chk) {
+      return (Array.isArray(chk?.items) ? chk.items : []).filter((i) => i && !String(i.serviceName || '').startsWith('業績調整/退款'));
+    }
+    // 顧客最近一筆結帳（上次操作）：排除指定預約本身的結帳；純調整偽項目紀錄不算。
+    function lastCheckoutForCustomer(checkouts, customer, excludeAppointmentId) {
+      const list = (Array.isArray(checkouts) ? checkouts : []).filter((c) =>
+        c && typeof c.date === 'string' && c.date &&
+        checkoutBelongsToCustomer(c, customer) &&
+        !(excludeAppointmentId && c.appointmentId && String(c.appointmentId) === String(excludeAppointmentId)) &&
+        realCheckoutItems(c).length > 0);
+      list.sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+      return list[0] || null;
+    }
+    function formatLastVisitLabel(chk, employees, today) {
+      if (!chk) return '尚無消費紀錄';
+      const t = today || todayStr();
+      const ms = Date.parse(`${t}T00:00:00`) - Date.parse(`${chk.date}T00:00:00`);
+      const days = Number.isFinite(ms) ? Math.round(ms / 86400000) : null;
+      let ago = '';
+      if (days !== null && days >= 0) {
+        if (days === 0) ago = '（今天）';
+        else if (days === 1) ago = '（昨天）';
+        else if (days < 30) ago = `（距今 ${days} 天）`;
+        else ago = `（距今約 ${Math.max(1, Math.round(days / 30))} 個月）`;
+      }
+      const itemText = realCheckoutItems(chk).map((i) => itemLabel(i)).filter(Boolean).join('、');
+      const designerText = checkoutDesignerIds(chk)
+        .map((id) => ((Array.isArray(employees) ? employees : []).find((e) => String(e.id) === id) || {}).name || '')
+        .filter(Boolean).join('、');
+      return `上次操作：${chk.date}${ago}${itemText ? `・${itemText}` : ''}${designerText ? `・${designerText}` : ''}`;
+    }
+    // 儲值扣款對象：有 walletPayerId 以 id 為準；舊紀錄退回結帳顧客本人（姓名比對）。
+    function walletPayerOfCheckout(chk, customers) {
+      const list = Array.isArray(customers) ? customers : [];
+      if (!chk) return null;
+      if (chk.walletPayerId) return list.find((c) => String(c.id) === String(chk.walletPayerId)) || null;
+      if (chk.walletPayerName) return list.find((c) => c.name === chk.walletPayerName) || null;
+      if (chk.customerId) return list.find((c) => String(c.id) === String(chk.customerId)) || null;
+      return list.find((c) => c.name === chk.customerName) || null;
+    }
+    function isWalletPayerOther(chk) {
+      if (!chk || !chk.walletPayerName) return false;
+      if (chk.walletPayerId && chk.customerId) return String(chk.walletPayerId) !== String(chk.customerId);
+      return chk.walletPayerName !== chk.customerName;
+    }
+    // 從扣款對象餘額扣儲值（純函式）：餘額不足回 error，不產生負餘額。
+    function applyWalletSpend(customers, payerId, amount) {
+      const amt = Number(amount || 0) || 0;
+      const list = Array.isArray(customers) ? customers : [];
+      const payer = list.find((c) => String(c.id) === String(payerId || '')) || null;
+      if (amt <= 0) return { customers: list, payer, balanceAfter: payer ? Number(payer.wallet || 0) : 0 };
+      if (!payer) return { error: '找不到儲值扣款對象' };
+      const bal = Number(payer.wallet || 0) || 0;
+      if (amt > bal) return { error: `扣款對象「${payer.name}」儲值餘額不足（餘額 $${bal}）` };
+      const balanceAfter = bal - amt;
+      return {
+        payer,
+        balanceAfter,
+        customers: list.map((c) => (String(c.id) === String(payer.id) ? { ...c, wallet: balanceAfter, updatedAt: new Date().toISOString() } : c)),
+      };
+    }
+    // 退回儲值給原扣款對象（純函式）：退款/刪除結帳共用。
+    function applyWalletRefund(customers, chk, amount) {
+      const amt = Number(amount || 0) || 0;
+      const list = Array.isArray(customers) ? customers : [];
+      const target = walletPayerOfCheckout(chk, list);
+      if (amt <= 0 || !target) return { customers: list, target, balanceAfter: target ? Number(target.wallet || 0) : 0 };
+      const balanceAfter = (Number(target.wallet || 0) || 0) + amt;
+      return {
+        target,
+        balanceAfter,
+        customers: list.map((c) => (String(c.id) === String(target.id) ? { ...c, wallet: balanceAfter, updatedAt: new Date().toISOString() } : c)),
+      };
     }
     // 儲值月統計：只計 type='topup' 的方案儲值（舊紀錄無 type 視為 topup），扣款/退回/調整不混入贈送統計。
     function calcWalletTxnStats(walletTxns, month) {
@@ -1838,7 +1920,7 @@
       );
     }
 
-    function AppointmentModal({ initialDate, apt, employees, allEmployees, services, categories, customers, setCustomers, lineTemplates, appointments, daysOff, onClose, onSave, onDelete, onGoCheckout }) {
+    function AppointmentModal({ initialDate, apt, employees, allEmployees, services, categories, customers, setCustomers, checkouts, lineTemplates, appointments, daysOff, onClose, onSave, onDelete, onGoCheckout }) {
       const isCompleted = apt?.status === 'completed';
       const [customerName, setCustomerName] = useState(apt?.customerName || '');
       const [customerPhone, setCustomerPhone] = useState(apt?.customerPhone || '');
@@ -1885,6 +1967,17 @@
           setTimeout(() => setCopiedRemind(false), 2000);
         });
       };
+
+      // 上次操作：姓名/電話對應到既有顧客才顯示；編輯預約時排除該預約本身的結帳。
+      const matchedCustomer = (() => {
+        const name = customerName.trim();
+        const phone = customerPhone.trim();
+        if (!name && !phone) return null;
+        return (phone ? customers.find((c) => (c.phone || '').trim() === phone && (!name || c.name === name)) : null)
+          || (name ? customers.find((c) => c.name === name) : null)
+          || null;
+      })();
+      const lastVisit = matchedCustomer ? lastCheckoutForCustomer(checkouts, matchedCustomer, apt?.id) : null;
 
       const matchedCustomers = searchQuery.trim()
         ? customers.filter((c) => c.name.includes(searchQuery.trim()) || (c.phone || '').includes(searchQuery.trim()))
@@ -2064,6 +2157,9 @@
                 h('div', null, h('label', { className: 'text-[#6e5540]' }, '顧客姓名'), h('input', { value: customerName, onChange: (e) => { setCustomerName(e.target.value); if (formError) setFormError(''); }, className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' })),
                 h('div', null, h('label', { className: 'text-[#6e5540]' }, '聯絡電話'), h('input', { value: customerPhone, onChange: (e) => setCustomerPhone(e.target.value), className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' }))
               ),
+              matchedCustomer && h('div', { className: 'p-2.5 rounded-xl bg-[#faf6f0] border border-[#e6dcd0] text-[#6e5540]' },
+                lastVisit ? formatLastVisitLabel(lastVisit, allEmployees || employees) : '尚無消費紀錄'
+              ),
               h('div', { className: 'grid grid-cols-3 gap-2' },
                 h('input', { type: 'date', value: date, onChange: (e) => { if (e.target.value) setDate(e.target.value); }, className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }),
                 h('select', { value: startTime, title: '開始時間', onChange: (e) => { setStartTime(e.target.value); recalcEndTime(items, e.target.value); }, className: 'rounded-xl border border-[#e0d5c8] px-2 py-2' }, TIME_OPTIONS.map((t) => h('option', { key: t, value: t }, t))),
@@ -2187,12 +2283,14 @@
       const [pendingDeleteCheckout, setPendingDeleteCheckout] = useState(null);
       const [copiedBalanceId, setCopiedBalanceId] = useState(null);
       const [pendingComplete, setPendingComplete] = useState(false);
+      const [walletPayerId, setWalletPayerId] = useState('');
+      const [walletPayerQuery, setWalletPayerQuery] = useState('');
       const completingRef = useRef(false);
       const deletedCheckoutIdsRef = useRef(new Set());
       const loadedAptIdRef = useRef(null);
 
       const handleCopyBalance = (c) => {
-        const cusRec = customers.find((x) => x.name === c.customerName);
+        const cusRec = walletPayerOfCheckout(c, customers);
         const remainWallet = Math.max(0, Number(cusRec?.wallet || 0));
         const usedWallet = Number(c.payments?.wallet || 0);
         const itemText = (c.items || []).map((i) => itemLabel(i)).filter(Boolean).join('、') || '服務項目';
@@ -2211,16 +2309,21 @@
       };
 
       const cus = customers.find((c) => c.name === customerName);
+      // 儲值扣款對象：預設結帳顧客本人，可改選其他有餘額顧客代付。
+      const walletPayer = walletPayerId ? (customers.find((c) => String(c.id) === String(walletPayerId)) || null) : cus;
+      const walletPayerIsOther = Boolean(walletPayer && cus && String(walletPayer.id) !== String(cus.id));
       const subtotal = items.reduce((s, i) => s + Number(i.price || 0), 0);
       const totals = computeCheckoutTotals(subtotal, lineDiscount, googleDiscount, customDiscountAmount);
       const lineDiscountAmount = totals.lineDiscountAmount;
       const googleDiscountAmount = totals.googleDiscountAmount;
       const customDisc = totals.customDisc;
       const total = totals.total;
-      const walletBal = Math.max(0, Number(cus?.wallet || 0));
+      const walletBal = Math.max(0, Number(walletPayer?.wallet || 0));
+      const ownWalletBal = Math.max(0, Number(cus?.wallet || 0));
 
-      const applyWalletBalance = (targetTotal, currentPayments) => {
-        const useWallet = Math.min(walletBal, Math.max(0, Number(targetTotal || 0)));
+      const applyWalletBalance = (targetTotal, currentPayments, balOverride) => {
+        const bal = balOverride === undefined ? walletBal : Math.max(0, Number(balOverride || 0));
+        const useWallet = Math.min(bal, Math.max(0, Number(targetTotal || 0)));
         const rest = Math.max(0, Number(targetTotal || 0) - useWallet);
         const otherSum = Number(currentPayments?.linePay || 0) + Number(currentPayments?.jko || 0) + Number(currentPayments?.transfer || 0);
         if (otherSum > 0 && otherSum <= rest) {
@@ -2250,6 +2353,8 @@
           const useWallet = Math.min(bal, initSub);
           setPayments({ cash: Math.max(0, initSub - useWallet), linePay: 0, jko: 0, transfer: 0, wallet: useWallet });
           setNotes(checkoutApt.notes || '');
+          setWalletPayerId('');
+          setWalletPayerQuery('');
           setToastMsg('');
         }
       }, [checkoutApt]);
@@ -2269,8 +2374,12 @@
           setToastMsg(`付款總和（$${paySum}）需等於應付金額（$${total}）`);
           return;
         }
+        if (Number(payments.wallet || 0) > 0 && !walletPayer) {
+          setToastMsg('找不到儲值扣款對象，請重新選擇');
+          return;
+        }
         if (Number(payments.wallet || 0) > walletBal) {
-          setToastMsg('顧客儲值餘額不足');
+          setToastMsg(`扣款對象「${walletPayer?.name || customerName}」儲值餘額不足（餘額 $${walletBal}）`);
           return;
         }
         setToastMsg('');
@@ -2286,6 +2395,9 @@
           appointmentId: checkoutApt?.id || null,
           date,
           customerName: customerName.trim(),
+          customerId: cus?.id || '',
+          walletPayerId: Number(payments.wallet || 0) > 0 && walletPayer ? walletPayer.id : '',
+          walletPayerName: Number(payments.wallet || 0) > 0 && walletPayer ? walletPayer.name : '',
           items,
           subtotal,
           lineDiscountAmount,
@@ -2301,10 +2413,14 @@
           updatedAt: new Date().toISOString(),
         };
         setCheckouts((p) => [...p, rec]);
-        if (Number(payments.wallet || 0) > 0 && cus) {
+        if (Number(payments.wallet || 0) > 0 && walletPayer) {
           const spendAmt = Number(payments.wallet || 0);
-          setCustomers((p) => p.map((c) => (c.id === cus.id ? { ...c, wallet: Math.max(0, Number(c.wallet || 0) - spendAmt), updatedAt: new Date().toISOString() } : c)));
-          setWalletTxns((p) => [...p, makeWalletTxn({ customerId: cus.id, customerName: cus.name, amount: -spendAmt, type: 'spend', date, balanceAfter: Math.max(0, Number(cus.wallet || 0) - spendAmt), checkoutId: rec.id, note: `結帳扣款：${items.map((i) => itemLabel(i)).filter(Boolean).join('、')}` })]);
+          const spend = applyWalletSpend(customers, walletPayer.id, spendAmt);
+          if (!spend.error) {
+            setCustomers(spend.customers);
+            const itemText = items.map((i) => itemLabel(i)).filter(Boolean).join('、');
+            setWalletTxns((p) => [...p, makeWalletTxn({ customerId: walletPayer.id, customerName: walletPayer.name, amount: -spendAmt, type: 'spend', date, balanceAfter: spend.balanceAfter, checkoutId: rec.id, note: walletPayerIsOther ? `代付：${customerName.trim()}・結帳扣款：${itemText}` : `結帳扣款：${itemText}` })]);
+          }
         }
         if (checkoutApt?.id) {
           setAppointments((p) => p.map((a) => (a.id === checkoutApt.id ? { ...a, status: 'completed', updatedAt: new Date().toISOString() } : a)));
@@ -2337,7 +2453,7 @@
         ),
         checkoutApt && h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
           h('div', { className: 'flex flex-wrap justify-between items-center gap-2 border-b border-[#f0e8de] pb-2' },
-            h('div', { className: 'font-black text-sm' }, `結帳單 — ${customerName}（儲值餘額 $${walletBal}）`),
+            h('div', { className: 'font-black text-sm' }, `結帳單 — ${customerName}（儲值餘額 $${ownWalletBal}）`),
             h('div', { className: 'flex items-center gap-2' },
               walletBal > 0 && h('button', { type: 'button', onClick: () => setPayments((prev) => applyWalletBalance(total, prev)), className: 'px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-700 font-black' }, `帶入餘額 ($${Math.min(walletBal, total)})`),
               h('button', { type: 'button', onClick: () => setCheckoutApt(null), className: 'text-[#9c826b]' }, '返回列表')
@@ -2394,6 +2510,29 @@
             )
           ),
           h('div', { className: 'p-3 rounded-xl bg-[#faf6f0] flex justify-between font-black' }, h('span', null, '應付總金額'), h('span', { className: 'text-lg text-[#8c6b4f]' }, `$${total}`)),
+          h('div', { className: 'p-3 rounded-xl bg-[#fcfaf7] border border-[#e6dcd0] space-y-2' },
+            h('div', { className: 'flex flex-wrap justify-between items-center gap-2' },
+              h('span', { className: 'text-[#6e5540]' }, '儲值扣款對象'),
+              h('span', { className: walletPayerIsOther ? 'text-amber-700 font-black' : 'text-[#6e5540]' },
+                walletPayer ? `${walletPayer.name}（餘額 $${walletBal}）${walletPayerIsOther ? '・代付' : '・本人'}` : '尚未選擇'),
+              walletPayerIsOther && h('button', { type: 'button', onClick: () => { setWalletPayerId(''); setWalletPayerQuery(''); setPayments((prev) => applyWalletBalance(total, prev, ownWalletBal)); }, className: 'text-[10px] text-[#8c6b4f] underline' }, '改回本人')
+            ),
+            h('input', { value: walletPayerQuery, onChange: (e) => setWalletPayerQuery(e.target.value), placeholder: '搜尋其他顧客代付（姓名或電話）...', className: 'w-full rounded-xl border bg-white px-3 py-1.5' }),
+            walletPayerQuery.trim() && h('div', { className: 'border border-[#e0d5c8] rounded-xl bg-white max-h-36 overflow-y-auto' },
+              (() => {
+                const q = walletPayerQuery.trim();
+                const opts = customers.filter((c) => Number(c.wallet || 0) > 0 && (c.name.includes(q) || (c.phone || '').includes(q)));
+                return opts.length === 0
+                  ? h('div', { className: 'px-3 py-2 text-[#9c826b]' }, '找不到有儲值餘額的顧客')
+                  : opts.map((c) => h('button', {
+                      key: c.id,
+                      type: 'button',
+                      onClick: () => { setWalletPayerId(c.id); setWalletPayerQuery(''); setPayments((prev) => applyWalletBalance(total, prev, Math.max(0, Number(c.wallet || 0)))); },
+                      className: 'w-full text-left px-3 py-2 hover:bg-[#faf6f0] flex justify-between',
+                    }, h('span', null, c.name), h('span', { className: 'text-emerald-700' }, `餘額 $${Number(c.wallet || 0)}`)));
+              })()
+            )
+          ),
           h('div', { className: 'grid grid-cols-2 md:grid-cols-4 gap-2' },
             [['cash', '現金'], ['linePay', 'LINE Pay'], ['jko', '街口支付'], ['transfer', '轉帳'], ['wallet', '儲值扣款']].map(([k, label]) =>
               h('div', { key: k },
@@ -2438,6 +2577,7 @@
                 if (Number(p.wallet || 0) > 0) parts.push(`儲值 $${Number(p.wallet)}`);
                 return h('div', { className: 'text-[11px] text-[#6e5540]' }, `付款：${parts.length > 0 ? parts.join(' / ') : '未填寫'}`);
               })(),
+              isWalletPayerOther(c) && h('div', { className: 'text-[11px] text-amber-700' }, `儲值扣款：${c.walletPayerName}（代付）`),
               Number(c.customDiscountAmount || 0) > 0 && h('div', { className: 'text-[11px] text-amber-700' }, `自訂折扣 -$${c.customDiscountAmount}${c.customDiscountReason ? `（${c.customDiscountReason}）` : ''} · ${c.customDiscountBearer === 'designer' ? '算設計師' : '算公司'}`),
               c.notes && h('div', { className: 'text-[11px] text-[#8c6b4f]' }, `備註：${c.notes}`)
             ),
@@ -2451,7 +2591,7 @@
         ),
         pendingComplete && h(ConfirmModal, {
           title: `確定完成「${customerName}」的結帳？`,
-          desc: `應付 $${total}，其中儲值扣款 $${Number(payments.wallet || 0)}。${items.some((i) => hasSplit(i)) ? `拆帳：${items.filter((i) => hasSplit(i)).map((i) => `${i.serviceName}（${itemDesignerText(i, (id) => (employees.find((e) => e.id === id) || {}).name)}）`).join('；')}。` : ''}完成後預約會標記為已結帳。`,
+          desc: `應付 $${total}，其中儲值扣款 $${Number(payments.wallet || 0)}${Number(payments.wallet || 0) > 0 && walletPayer ? `（扣款對象：${walletPayer.name}${walletPayerIsOther ? `，代付「${customerName}」` : ''}）` : ''}。${items.some((i) => hasSplit(i)) ? `拆帳：${items.filter((i) => hasSplit(i)).map((i) => `${i.serviceName}（${itemDesignerText(i, (id) => (employees.find((e) => e.id === id) || {}).name)}）`).join('；')}。` : ''}完成後預約會標記為已結帳。`,
           confirmText: '確定結帳',
           confirmClass: 'bg-emerald-600',
           onCancel: () => setPendingComplete(false),
@@ -2459,7 +2599,7 @@
         }),
         pendingDeleteCheckout && h(ConfirmModal, {
           title: `確定刪除「${pendingDeleteCheckout.customerName}」的結帳紀錄？`,
-          desc: `金額 $${pendingDeleteCheckout.total}。若原為預約單將恢復為待結帳，若有儲值扣款 $${Number(pendingDeleteCheckout.payments?.wallet || 0)} 將退回餘額。刪除後無法復原。`,
+          desc: `金額 $${pendingDeleteCheckout.total}。若原為預約單將恢復為待結帳，若有儲值扣款 $${Number(pendingDeleteCheckout.payments?.wallet || 0)} 將退回${isWalletPayerOther(pendingDeleteCheckout) ? `扣款對象「${pendingDeleteCheckout.walletPayerName}」` : '顧客'}餘額。刪除後無法復原。`,
           onCancel: () => setPendingDeleteCheckout(null),
           onConfirm: () => {
             const c = pendingDeleteCheckout;
@@ -2469,10 +2609,10 @@
             if (c.appointmentId) setAppointments((p) => p.map((a) => (a.id === c.appointmentId ? { ...a, status: 'scheduled', updatedAt: new Date().toISOString() } : a)));
             const walletRefund = Number(c.payments?.wallet || 0);
             if (walletRefund > 0) {
-              const target = customers.find((cus) => cus.name === c.customerName);
-              if (target) {
-                setCustomers((p) => p.map((cus) => (cus.id === target.id ? { ...cus, wallet: Number(cus.wallet || 0) + walletRefund, updatedAt: new Date().toISOString() } : cus)));
-                setWalletTxns((p) => [...p, makeWalletTxn({ customerId: target.id, customerName: target.name, amount: walletRefund, type: 'refund', balanceAfter: Number(target.wallet || 0) + walletRefund, checkoutId: c.id, note: '刪除結帳退回儲值' })]);
+              const refund = applyWalletRefund(customers, c, walletRefund);
+              if (refund.target) {
+                setCustomers(refund.customers);
+                setWalletTxns((p) => [...p, makeWalletTxn({ customerId: refund.target.id, customerName: refund.target.name, amount: walletRefund, type: 'refund', balanceAfter: refund.balanceAfter, checkoutId: c.id, note: isWalletPayerOther(c) ? `刪除結帳退回儲值（代付：${c.customerName}）` : '刪除結帳退回儲值' })]);
               }
             }
             setPendingDeleteCheckout(null);
@@ -2525,10 +2665,10 @@
             if (result.error) { setToastMsg(result.error); setPendingAdjust(null); return; }
             setCheckouts((prev) => prev.map((chk) => (chk.id === adj.checkout.id ? result.checkout : chk)));
             if (result.walletRefund > 0) {
-              const target = customers.find((cus) => cus.name === adj.checkout.customerName);
-              if (target) {
-                setCustomers((prev) => prev.map((cus) => (cus.id === target.id ? { ...cus, wallet: Number(cus.wallet || 0) + result.walletRefund, updatedAt: new Date().toISOString() } : cus)));
-                setWalletTxns((p) => [...p, makeWalletTxn({ customerId: target.id, customerName: target.name, amount: result.walletRefund, type: 'refund', balanceAfter: Number(target.wallet || 0) + result.walletRefund, checkoutId: adj.checkout.id, note: `退款退回儲值${adj.reason ? `（${adj.reason}）` : ''}` })]);
+              const refund = applyWalletRefund(customers, adj.checkout, result.walletRefund);
+              if (refund.target) {
+                setCustomers(refund.customers);
+                setWalletTxns((p) => [...p, makeWalletTxn({ customerId: refund.target.id, customerName: refund.target.name, amount: result.walletRefund, type: 'refund', balanceAfter: refund.balanceAfter, checkoutId: adj.checkout.id, note: `退款退回儲值${isWalletPayerOther(adj.checkout) ? `（代付：${adj.checkout.customerName}）` : ''}${adj.reason ? `（${adj.reason}）` : ''}` })]);
               }
             }
             setPendingAdjust(null);
@@ -3213,7 +3353,7 @@
     function buildCheckoutCsvRows(checkouts, employees) {
       const empName = {};
       (Array.isArray(employees) ? employees : []).forEach((e) => { if (e && e.id) empName[e.id] = e.name || ''; });
-      const rows = [['日期', '顧客姓名', '項目', '設計師', '小計', '折扣合計', '總額', '現金', 'LINE Pay', '街口支付', '轉帳', '儲值扣款', '備註']];
+      const rows = [['日期', '顧客姓名', '項目', '設計師', '小計', '折扣合計', '總額', '現金', 'LINE Pay', '街口支付', '轉帳', '儲值扣款', '儲值扣款對象', '備註']];
       const sorted = [...(Array.isArray(checkouts) ? checkouts : [])].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
       sorted.forEach((c) => {
         const items = Array.isArray(c.items) ? c.items : [];
@@ -3227,6 +3367,7 @@
           Number(c.subtotal || 0) || 0, discount, Number(c.total || 0) || 0,
           Number(c.payments?.cash || 0) || 0, Number(c.payments?.linePay || 0) || 0, Number(c.payments?.jko || 0) || 0,
           Number(c.payments?.transfer || 0) || 0, Number(c.payments?.wallet || 0) || 0,
+          isWalletPayerOther(c) ? c.walletPayerName : '',
           c.notes || '',
         ]);
       });
@@ -4067,6 +4208,7 @@
           categories,
           customers,
           setCustomers,
+          checkouts,
           lineTemplates,
           appointments,
           daysOff,
