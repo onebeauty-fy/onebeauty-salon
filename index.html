@@ -1881,7 +1881,7 @@
             const [a, b] = halfSplitAmounts(item.price);
             onPatch({ splits: [
               { designerId: item.designerId, amount: a, isDesignated: Boolean(item.isDesignated) },
-              { designerId: other.id, amount: b, isDesignated: Boolean(item.isDesignated) },
+              { designerId: '', amount: b, isDesignated: false },
             ] });
           },
           className: 'px-2 py-1 rounded-lg bg-[#e8f0fe] text-[#3b5998] font-black text-[11px]',
@@ -1905,6 +1905,7 @@
           h('input', { type: 'number', value: spA.amount, onChange: (e) => setAmount(0, e.target.value), className: 'w-20 rounded-lg border bg-white px-2 py-1 text-right' }),
           h('span', null, '＋'),
           h('select', { value: spB.designerId, onChange: (e) => onPatch({ splits: [spA, { ...spB, designerId: e.target.value }] }), className: 'rounded-lg border bg-white px-2 py-1' },
+            h('option', { value: '' }, '請選擇設計師'),
             emps.map((e) => h('option', { key: e.id, value: e.id }, e.name))
           ),
           h('span', null, '$'),
@@ -1946,8 +1947,8 @@
           id: newId('it'),
           serviceName: apt?.serviceName || firstSrv?.name || '單色凝膠美甲',
           price: apt?.price ?? firstSrv?.price ?? 1200,
-          designerId: apt?.designerId || employees[0]?.id || '',
-          isDesignated: apt?.isDesignated ?? true,
+          designerId: apt?.designerId || '',
+          isDesignated: apt ? Boolean(apt.isDesignated) : false,
           isProduct: Boolean(firstSrv?.isProduct),
           qty: 1,
           unitPrice: apt?.price ?? firstSrv?.price ?? 1200,
@@ -2043,8 +2044,8 @@
             id: newId('it'),
             serviceName: firstSrv?.name || '',
             price: firstSrv?.price ?? 0,
-            designerId: employees[0]?.id || '',
-            isDesignated: true,
+            designerId: '',
+            isDesignated: false,
             isProduct: Boolean(firstSrv?.isProduct),
             qty: 1,
             unitPrice: firstSrv?.price ?? 0,
@@ -2073,7 +2074,7 @@
           date, startTime, endTime,
           customerName: name,
           customerPhone: customerPhone.trim(),
-          designerId: first.designerId || employees[0]?.id || '',
+          designerId: first.designerId || '',
           serviceName: items.map((i) => itemLabel(i)).filter(Boolean).join('、'),
           price: items.reduce((s, i) => s + Number(i.price || 0), 0),
           isDesignated: Boolean(first.isDesignated),
@@ -2089,7 +2090,8 @@
         if (!date) return '請選擇預約日期';
         if (!startTime || !endTime || timeToMinutes(endTime) < timeToMinutes(startTime)) return '結束時間不可早於開始時間';
         if (items.length === 0) return '請至少保留一個預約項目';
-        if (items.some((i) => !i.serviceName || !i.designerId)) return '每個項目都要選擇服務與設計師';
+        if (items.some((i) => !i.serviceName)) return '每個項目都要選擇服務';
+        if (items.some((i) => itemSplits(i).some((sp) => !sp.designerId))) return '請選擇設計師';
         if (items.some((i) => !Number.isFinite(Number(i.price)) || Number(i.price) < 0)) return '項目金額不能是負數';
         const splitErr = items.map((i) => validateSplitItem(i)).find(Boolean);
         if (splitErr) return splitErr;
@@ -2214,6 +2216,7 @@
                   ),
                   h('div', { className: 'flex gap-2 items-center' },
                     h('select', { value: it.designerId, onChange: (e) => updateItem(idx, { designerId: e.target.value }), className: 'flex-1 rounded-lg border bg-white px-2 py-1.5' },
+                      h('option', { value: '' }, '請選擇設計師'),
                       selectableEmployees.map((e) => h('option', { key: e.id, value: e.id }, `${e.name}${e._hidden ? '（已隱藏）' : ''}`))
                     ),
                     h('label', { className: 'flex items-center gap-1' },
@@ -2340,7 +2343,7 @@
           setCustomerName(cName);
           const list = Array.isArray(checkoutApt.items) && checkoutApt.items.length > 0
             ? checkoutApt.items
-            : [{ id: newId('it'), serviceName: checkoutApt.serviceName || '', price: checkoutApt.price || 0, qty: 1, unitPrice: checkoutApt.price || 0, designerId: checkoutApt.designerId || employees[0]?.id || '', isDesignated: Boolean(checkoutApt.isDesignated), isProduct: false }];
+            : [{ id: newId('it'), serviceName: checkoutApt.serviceName || '', price: checkoutApt.price || 0, qty: 1, unitPrice: checkoutApt.price || 0, designerId: checkoutApt.designerId || '', isDesignated: Boolean(checkoutApt.isDesignated), isProduct: false }];
           setItems(list);
           setLineDiscount(false);
           setGoogleDiscount(false);
@@ -2366,7 +2369,8 @@
       const requestComplete = () => {
         if (completingRef.current) return;
         if (!customerName.trim() || items.length === 0) { setToastMsg('請確認顧客與結帳項目'); return; }
-        if (items.some((i) => !i.designerId || !Number.isFinite(Number(i.price)) || Number(i.price) < 0)) { setToastMsg('項目金額不能是負數，且每項都要選擇設計師'); return; }
+        if (items.some((i) => itemSplits(i).some((sp) => !sp.designerId))) { setToastMsg('請選擇設計師'); return; }
+        if (items.some((i) => !Number.isFinite(Number(i.price)) || Number(i.price) < 0)) { setToastMsg('項目金額不能是負數'); return; }
         const splitErr = items.map((i) => validateSplitItem(i)).find(Boolean);
         if (splitErr) { setToastMsg(splitErr); return; }
         if (Object.values(payments).some((v) => !Number.isFinite(Number(v)) || Number(v) < 0)) { setToastMsg('付款金額不能是負數'); return; }
@@ -2467,7 +2471,7 @@
             services.map((s) => h('button', {
               key: s.id,
               type: 'button',
-              onClick: () => { setItems((p) => [...p, { id: newId('it'), serviceName: s.name, price: s.price, qty: 1, unitPrice: s.price, designerId: employees[0]?.id || '', isDesignated: true, isProduct: Boolean(s.isProduct) }]); setAddOpen(false); },
+              onClick: () => { setItems((p) => [...p, { id: newId('it'), serviceName: s.name, price: s.price, qty: 1, unitPrice: s.price, designerId: '', isDesignated: false, isProduct: Boolean(s.isProduct) }]); setAddOpen(false); },
               className: 'px-2 py-1 rounded bg-white border text-[11px]',
             }, `${s.name} ($${s.price})`))
           ),
@@ -2476,6 +2480,7 @@
             return h('div', { key: it.id || idx, className: 'flex flex-wrap gap-2 items-center p-2 rounded-xl bg-[#fcfaf7] border' },
               h('span', { className: 'flex-1 min-w-[90px]' }, it.serviceName),
               h('select', { value: it.designerId, onChange: (e) => patchItem({ designerId: e.target.value }), className: 'rounded-lg border px-2 py-1 bg-white' },
+                h('option', { value: '' }, '請選擇設計師'),
                 employees.map((e) => h('option', { key: e.id, value: e.id }, e.name))
               ),
               h('label', { className: 'flex items-center gap-1' },
