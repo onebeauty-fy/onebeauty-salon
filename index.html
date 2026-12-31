@@ -128,6 +128,7 @@
   <script type="module">
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
     import { getFirestore, doc, onSnapshot, setDoc, runTransaction } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+    import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, setPersistence, browserLocalPersistence } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 
     if (!window.React || !window.ReactDOM) {
       document.getElementById('root').innerHTML =
@@ -980,11 +981,21 @@
     };
 
     let db = null;
+    let auth = null;
+    // 正式登入帳號 UID 白名單：每人一組，只有這四組帳號能進入系統（Firestore 規則也會鎖這四組 UID）。
+    const ALLOWED_AUTH_UIDS = [
+      'v3132HnXbtRkhsK8wNWTCfLzBOJ2', // 萱萱
+      'weU3Dv4ckiUVf5BeEcjOiIk1F2u1', // 婷婷
+      'y1un3wEMheMkxb2L6OWRhE1YYFk2', // 慈慈
+      '8WLpl87hBpdDF5TE9J6nNCt4gbd2', // 希希
+    ];
     try {
       const app = initializeApp(firebaseConfig);
       db = getFirestore(app);
+      auth = getAuth(app);
     } catch (_) {
       db = null;
+      auth = null;
     }
     const CLOUD_DOC_REF = db ? doc(db, 'salon_data', 'main') : null;
 
@@ -3668,7 +3679,7 @@
       );
     }
 
-    function App() {
+    function App({ onAuthSignOut }) {
       const init = useMemo(() => loadInitial(), []);
       const [employees, setEmployees] = useState(() => (Array.isArray(init?.employees) && init.employees.length > 0 ? init.employees : DEFAULT_EMPLOYEES));
       const [services, setServices] = useState(() => (Array.isArray(init?.services) ? init.services : DEFAULT_SERVICES));
@@ -3909,6 +3920,11 @@
               setCloudWriteEnabled(false);
               setInitialLoaded(true);
               const reason = err && (err.code || err.message) ? String(err.code || err.message).slice(0, 60) : '未知錯誤';
+              if (err && err.code === 'permission-denied') {
+                // 權限被拒不重試、不覆寫本機；多半是登入帳號不對或規則已鎖定。
+                setCloudStatus('雲端權限不足（permission-denied）：請確認登入的是店裡正式帳號，本機資料未被覆寫。');
+                return;
+              }
               setCloudStatus(`同步離線（本機模式，重新連線後自動同步）：${reason}`);
               retryTimer = setTimeout(() => { if (!cancelled) subscribe(); }, 20000);
             }
@@ -3994,7 +4010,9 @@
             .catch((err) => {
               const reason = err && (err.code || err.message) ? String(err.code || err.message).slice(0, 80) : '未知錯誤';
               dirtyLocalRef.current = true;
-              if (attempt < 5 && pendingSaveRef.current === toSave) {
+              if (err && err.code === 'permission-denied') {
+                setCloudStatus('雲端權限不足（permission-denied），資料已存本機未上傳：請確認登入的是店裡正式帳號，請勿清除瀏覽器資料。');
+              } else if (attempt < 5 && pendingSaveRef.current === toSave) {
                 setCloudStatus(`雲端寫入失敗，自動重試中（${reason}）`);
                 saveTimerRef.current = setTimeout(() => attemptSave(attempt + 1), 2000);
               } else {
@@ -4175,7 +4193,18 @@
             ),
             h('div', { className: 'p-3 border-t border-[#f0e8de] space-y-2' },
               h('div', { className: 'text-[10px] font-bold text-center text-[#9c826b]' }, cloudStatus),
-              h('button', { type: 'button', onClick: handleLogout, className: 'w-full py-2 rounded-xl border border-[#e0d5c8] text-xs font-black text-[#6e5540] hover:bg-[#faf6f0]' }, '登出')
+              h('button', { type: 'button', onClick: handleLogout, className: 'w-full py-2 rounded-xl border border-[#e0d5c8] text-xs font-black text-[#6e5540] hover:bg-[#faf6f0]' }, '登出'),
+              h('button', {
+                type: 'button',
+                onClick: () => {
+                  const unsynced = Boolean(pendingSaveRef.current || dirtyLocalRef.current) || cloudStatus !== '雲端已同步';
+                  const warn = unsynced ? '目前尚有資料未同步到雲端，登出後這些資料只留在這台裝置，請先等「雲端已同步」再登出。\n\n' : '';
+                  if (!window.confirm(`${warn}確定要登出正式帳號嗎？登出後需重新輸入正式帳號密碼才能進入系統。`)) return;
+                  if (!window.confirm('再次確認：登出正式帳號？')) return;
+                  if (onAuthSignOut) onAuthSignOut();
+                },
+                className: 'w-full py-2 rounded-xl border border-red-200 text-xs font-black text-red-600 hover:bg-red-50',
+              }, '登出正式帳號')
             )
           ),
           h('main', { className: 'flex-1 min-w-0 flex flex-col' },
@@ -4225,7 +4254,97 @@
       );
     }
 
-    window.ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+
+    // Firebase Auth 閘門：未登入正式帳號前不掛載 App，
+    // 因此不會訂閱 Firestore、不會顯示任何顧客資料。
+    function AuthGate() {
+      const [authState, setAuthState] = useState('checking'); // checking | signedOut | signedIn
+      const [email, setEmail] = useState('');
+      const [password, setPassword] = useState('');
+      const [error, setError] = useState('');
+      const [busy, setBusy] = useState(false);
+
+      useEffect(() => {
+        if (!auth) { setAuthState('signedOut'); setError('系統連線初始化失敗，請檢查網路後重新整理。'); return undefined; }
+        const unsub = onAuthStateChanged(auth, (user) => {
+          if (!user) { setAuthState('signedOut'); return; }
+          if (!ALLOWED_AUTH_UIDS.includes(user.uid)) {
+            setError('此帳號無權限，請使用店裡正式帳號登入。');
+            setAuthState('signedOut');
+            signOut(auth).catch(() => {});
+            return;
+          }
+          setError('');
+          setAuthState('signedIn');
+        }, () => {
+          setAuthState('signedOut');
+          setError('登入狀態檢查失敗，請檢查網路後重新整理。');
+        });
+        return () => unsub();
+      }, []);
+
+      const handleAuthLogin = async (e) => {
+        e.preventDefault();
+        if (busy || !auth) return;
+        setBusy(true);
+        setError('');
+        try {
+          await setPersistence(auth, browserLocalPersistence);
+          const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+          if (!ALLOWED_AUTH_UIDS.includes(cred.user.uid)) {
+            await signOut(auth).catch(() => {});
+            setError('此帳號無權限，請使用店裡正式帳號登入。');
+            setAuthState('signedOut');
+          }
+          setPassword('');
+        } catch (err) {
+          const code = err && err.code ? String(err.code) : '';
+          if (code === 'auth/network-request-failed') setError('網路連線有問題，請檢查網路後再試一次。');
+          else if (code === 'auth/too-many-requests') setError('嘗試次數太多，請稍等幾分鐘再試。');
+          else if (code === 'auth/invalid-email') setError('Email 格式不正確，請再檢查一次。');
+          else setError('帳號或密碼錯誤，請再試一次。');
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      if (authState === 'checking') {
+        return h('div', { className: 'min-h-screen bg-[#f7f2ec] flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white w-full max-w-sm rounded-3xl p-6 shadow-xl border border-[#e6dcd0] text-center space-y-3' },
+            h('div', { className: 'font-black text-base text-[#8c6b4f]' }, 'ONE BEAUTY SALON'),
+            h('div', { className: 'text-xs font-bold text-[#9c826b]' }, '正在確認登入狀態，請稍候…')
+          )
+        );
+      }
+
+      if (authState !== 'signedIn') {
+        return h('div', { className: 'min-h-screen bg-[#f7f2ec] flex items-center justify-center p-4' },
+          h('form', { onSubmit: handleAuthLogin, className: 'bg-white w-full max-w-sm rounded-3xl p-6 shadow-xl border border-[#e6dcd0] space-y-5' },
+            h('div', { className: 'text-center space-y-2' },
+              h('div', { className: 'w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-[#8c6b4f] to-[#c4a484] text-white font-black text-xl flex items-center justify-center shadow' }, 'OB'),
+              h('h1', { className: 'font-black text-lg text-[#4e3827]' }, 'ONE BEAUTY SALON'),
+              h('p', { className: 'text-xs font-bold text-[#9c826b]' }, '請先登入店裡正式帳號')
+            ),
+            h('div', { className: 'space-y-3' },
+              h('div', null,
+                h('label', { className: 'text-xs font-bold text-[#6e5540]' }, 'Email'),
+                h('input', { type: 'email', value: email, onChange: (e) => setEmail(e.target.value), placeholder: '輸入正式帳號 Email', autoComplete: 'username', className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2.5 text-sm font-bold' })
+              ),
+              h('div', null,
+                h('label', { className: 'text-xs font-bold text-[#6e5540]' }, '密碼'),
+                h('input', { type: 'password', value: password, onChange: (e) => setPassword(e.target.value), placeholder: '輸入正式帳號密碼', autoComplete: 'current-password', className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2.5 text-sm font-bold' })
+              ),
+              error && h('p', { className: 'text-xs font-bold text-red-500 text-center leading-relaxed' }, error)
+            ),
+            h('button', { type: 'submit', disabled: busy, className: 'w-full py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black text-sm shadow disabled:opacity-60' }, busy ? '登入中…' : '登入')
+          )
+        );
+      }
+
+      return h(App, { onAuthSignOut: () => { if (auth) signOut(auth).catch(() => {}); } });
+    }
+
+    window.ReactDOM.createRoot(document.getElementById('root')).render(h(AuthGate));
   </script>
 </body>
 </html>
