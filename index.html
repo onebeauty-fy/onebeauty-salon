@@ -210,6 +210,15 @@
       const n = Number(v);
       return Number.isFinite(n) ? n : (fallback || 0);
     };
+    // 非管理員顯示顧客電話時遮罩後三碼（只遮顯示，資料本身不改）。
+    // 長度 <=3 全遮；空值原樣回傳由呼叫端決定「無電話」文字。
+    const maskPhone = (phone, isAdmin) => {
+      const p = phone === null || phone === undefined ? '' : String(phone);
+      if (isAdmin || !p) return p;
+      const t = p.trim();
+      if (t.length <= 3) return '***';
+      return t.slice(0, -3) + '***';
+    };
     // 操作時間區分「未設定」與「明確 0」：缺失/null/空白/非數字預設 60 分，
     // 明確存入的 0 保留 0（不計時）；其餘四捨五入並夾在 0–720。
     const normalizeDuration = (v) => {
@@ -270,7 +279,7 @@
       if (field === 'employees') {
         r.name = strField(r.name); r.role = r.role === 'admin' ? 'admin' : 'designer';
         r.password = strField(r.password);
-        ['baseSalary', 'commissionThreshold', 'monthlyDaysOff', 'annualLeaveDays'].forEach((k) => { r[k] = Math.max(0, numField(r[k])); });
+        ['baseSalary', 'allowance', 'commissionThreshold', 'monthlyDaysOff', 'annualLeaveDays'].forEach((k) => { r[k] = Math.max(0, numField(r[k])); });
         r.designatedRate = clampNum(r.designatedRate, 0, 100);
         r.nonDesignatedRate = clampNum(r.nonDesignatedRate, 0, 100);
         r.specialRates = Array.isArray(r.specialRates)
@@ -841,8 +850,8 @@
     const DEFAULT_CATEGORIES = ['美甲', '美睫', '紋繡', '產品'];
     const DEFAULT_EMPLOYEES = [
       // 僅供全新安裝、尚無雲端/本機資料時登入設定；既有店家的真實人員資料來自雲端，不受此預設影響。
-      { id: 'emp_1', name: '管理者', role: 'admin', password: '0000', color: '#D4A373', baseSalary: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 },
-      { id: 'emp_2', name: '設計師', role: 'designer', password: '0000', color: '#A3B18A', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 },
+      { id: 'emp_1', name: '管理者', role: 'admin', password: '0000', color: '#D4A373', baseSalary: 0, allowance: 0, commissionThreshold: 0, designatedRate: 40, nonDesignatedRate: 35, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 },
+      { id: 'emp_2', name: '設計師', role: 'designer', password: '0000', color: '#A3B18A', baseSalary: 0, allowance: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 },
     ];
     const DEFAULT_SERVICES = [
       { id: 'srv_1', category: '美甲', name: '單色凝膠美甲', price: 1200, duration: 90, isProduct: false },
@@ -1297,7 +1306,9 @@
         }
       }
 
+      const allowance = Math.max(0, Number(emp.allowance || 0));
       return {
+        allowance,
         sales,
         designerDiscountDeduct,
         effectiveSales,
@@ -1311,7 +1322,7 @@
         promoCount, promoCommission,
         storeTotal, storeBonusTriggered, storeBonusAmt,
         personalBonusAmt, personalTierLabel,
-        totalPay: Number(emp.baseSalary || 0) + commission + storeBonusAmt + personalBonusAmt,
+        totalPay: Number(emp.baseSalary || 0) + allowance + commission + storeBonusAmt + personalBonusAmt,
       };
     }
 
@@ -1932,10 +1943,13 @@
       );
     }
 
-    function AppointmentModal({ initialDate, apt, employees, allEmployees, services, categories, customers, setCustomers, checkouts, lineTemplates, appointments, daysOff, onClose, onSave, onDelete, onGoCheckout }) {
+    function AppointmentModal({ initialDate, apt, employees, allEmployees, services, categories, customers, setCustomers, checkouts, lineTemplates, appointments, daysOff, isAdmin, onClose, onSave, onDelete, onGoCheckout }) {
       const isCompleted = apt?.status === 'completed';
       const [customerName, setCustomerName] = useState(apt?.customerName || '');
       const [customerPhone, setCustomerPhone] = useState(apt?.customerPhone || '');
+      // 非管理員：既有/選入的電話只顯示遮罩，完整號碼留在 state 供存檔；
+      // 手動重新輸入時才顯示自己打的內容。
+      const [phoneManual, setPhoneManual] = useState(false);
       const [searchQuery, setSearchQuery] = useState('');
       const [date, setDate] = useState(apt?.date || initialDate);
       const [startTime, setStartTime] = useState(apt?.startTime || '10:30');
@@ -2161,14 +2175,19 @@
                   matchedCustomers.map((c) => h('button', {
                     key: c.id,
                     type: 'button',
-                    onClick: () => { setCustomerName(c.name); setCustomerPhone(c.phone || ''); setSearchQuery(''); setFormError(''); },
+                    onClick: () => { setCustomerName(c.name); setCustomerPhone(c.phone || ''); setPhoneManual(false); setSearchQuery(''); setFormError(''); },
                     className: 'w-full text-left px-3 py-2 hover:bg-[#faf6f0] flex justify-between',
-                  }, h('span', null, c.name), h('span', { className: 'text-[#9c826b]' }, c.phone || '')))
+                  }, h('span', null, c.name), h('span', { className: 'text-[#9c826b]' }, maskPhone(c.phone, isAdmin))))
                 )
               ),
               h('div', { className: 'grid grid-cols-2 gap-2' },
                 h('div', null, h('label', { className: 'text-[#6e5540]' }, '顧客姓名'), h('input', { value: customerName, onChange: (e) => { setCustomerName(e.target.value); if (formError) setFormError(''); }, className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' })),
-                h('div', null, h('label', { className: 'text-[#6e5540]' }, '聯絡電話'), h('input', { value: customerPhone, onChange: (e) => setCustomerPhone(e.target.value), className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' }))
+                h('div', null, h('label', { className: 'text-[#6e5540]' }, '聯絡電話'),
+                  (!isAdmin && !phoneManual && customerPhone)
+                    ? h('div', { className: 'flex items-center gap-2 mt-1' },
+                        h('input', { value: maskPhone(customerPhone, false), readOnly: true, title: '非管理員僅顯示遮罩電話', className: 'flex-1 min-w-0 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm bg-[#faf6f0] text-[#9c826b]' }),
+                        h('button', { type: 'button', onClick: () => { setCustomerPhone(''); setPhoneManual(true); }, className: 'text-[10px] text-[#8c6b4f] underline whitespace-nowrap' }, '重新輸入'))
+                    : h('input', { value: customerPhone, onChange: (e) => { setCustomerPhone(e.target.value); setPhoneManual(true); }, className: 'w-full mt-1 rounded-xl border border-[#e0d5c8] px-3 py-2 text-sm' }))
               ),
               matchedCustomer && h('div', { className: 'p-2.5 rounded-xl bg-[#faf6f0] border border-[#e6dcd0] text-[#6e5540]' },
                 lastVisit ? formatLastVisitLabel(lastVisit, allEmployees || employees) : '尚無消費紀錄'
@@ -2721,7 +2740,7 @@
       );
     }
 
-    function CustomersView({ customers, setCustomers, checkouts, employees, walletTxns }) {
+    function CustomersView({ customers, setCustomers, checkouts, employees, walletTxns, isAdmin }) {
       const [query, setQuery] = useState('');
       const [newName, setNewName] = useState('');
       const [newPhone, setNewPhone] = useState('');
@@ -2745,7 +2764,7 @@
           return h('div', { key: c.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex flex-wrap justify-between items-center gap-2' },
             h('div', { className: 'space-y-0.5' },
               h('div', { className: 'font-black text-sm' }, c.name),
-              h('div', { className: 'text-[#9c826b]' }, `${c.phone || '無電話'} · 消費 ${count} 次 · 儲值 $${c.wallet || 0}`),
+              h('div', { className: 'text-[#9c826b]' }, `${c.phone ? maskPhone(c.phone, isAdmin) : '無電話'} · 消費 ${count} 次 · 儲值 $${c.wallet || 0}`),
               c.notes && h('div', { className: 'text-[11px] text-[#8c6b4f]' }, `備註：${c.notes}`)
             ),
             h('div', { className: 'flex gap-2' },
@@ -2767,12 +2786,14 @@
           h('div', { className: 'bg-white rounded-2xl p-5 w-full max-w-sm space-y-3' },
             h('div', { className: 'font-black text-sm' }, '編輯顧客資料'),
             h('input', { value: editing.name, onChange: (e) => setEditing({ ...editing, name: e.target.value }), className: 'w-full border rounded-xl px-3 py-2' }),
-            h('input', { value: editing.phone || '', onChange: (e) => setEditing({ ...editing, phone: e.target.value }), className: 'w-full border rounded-xl px-3 py-2' }),
+            isAdmin
+              ? h('input', { value: editing.phone || '', onChange: (e) => setEditing({ ...editing, phone: e.target.value }), className: 'w-full border rounded-xl px-3 py-2' })
+              : h('input', { value: editing.phone ? maskPhone(editing.phone, false) : '', readOnly: true, title: '非管理員僅顯示遮罩電話，存檔不會改動原電話', placeholder: '無電話', className: 'w-full border rounded-xl px-3 py-2 bg-[#faf6f0] text-[#9c826b]' }),
             h('div', { className: 'p-2.5 rounded-xl bg-[#faf6f0] flex justify-between items-center' }, h('span', null, '儲值餘額（唯讀）'), h('span', { className: 'flex items-center gap-2' }, h('span', { className: 'text-[#8c6b4f] font-black' }, `$${editing.wallet || 0}`), h('button', { type: 'button', onClick: () => { const c = customers.find((x) => x.id === editing.id) || editing; setEditing(null); setWalletHistoryCustomer(c); }, className: 'text-[10px] text-emerald-700 underline' }, '看明細'))),
             h('input', { value: editing.notes || '', onChange: (e) => setEditing({ ...editing, notes: e.target.value }), placeholder: '備註', className: 'w-full border rounded-xl px-3 py-2' }),
             h('div', { className: 'flex gap-2' },
               h('button', { type: 'button', onClick: () => setEditing(null), className: 'flex-1 py-2 rounded-xl border' }, '取消'),
-              h('button', { type: 'button', onClick: () => { if (!editing.name.trim()) return; setCustomers((p) => p.map((x) => (x.id === editing.id ? { ...x, name: editing.name.trim(), phone: (editing.phone || '').trim(), notes: editing.notes || '', updatedAt: new Date().toISOString() } : x))); setEditing(null); }, className: 'flex-1 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '儲存')
+              h('button', { type: 'button', onClick: () => { if (!editing.name.trim()) return; setCustomers((p) => p.map((x) => (x.id === editing.id ? { ...x, name: editing.name.trim(), phone: isAdmin ? (editing.phone || '').trim() : (x.phone || ''), notes: editing.notes || '', updatedAt: new Date().toISOString() } : x))); setEditing(null); }, className: 'flex-1 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '儲存')
             )
           )
         ),
@@ -2896,7 +2917,7 @@
             : '找不到符合的顧客，請確認搜尋關鍵字或切換到「全部顧客」。'
         ),
         list.map((c) => h('div', { key: c.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
-          h('div', { className: 'flex justify-between items-center' }, h('div', { className: 'font-black text-sm' }, `${c.name}（${c.phone || '無電話'}）`), h('div', { className: 'flex items-center gap-2' }, h('button', { type: 'button', onClick: () => setWalletHistoryCustomer(c), className: 'px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 text-[10px] font-black' }, '明細'), h('div', { className: 'text-emerald-700 font-black text-base' }, `$${c.wallet || 0}`))),
+          h('div', { className: 'flex justify-between items-center' }, h('div', { className: 'font-black text-sm' }, `${c.name}（${c.phone ? maskPhone(c.phone, isAdmin) : '無電話'}）`), h('div', { className: 'flex items-center gap-2' }, h('button', { type: 'button', onClick: () => setWalletHistoryCustomer(c), className: 'px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 text-[10px] font-black' }, '明細'), h('div', { className: 'text-emerald-700 font-black text-base' }, `$${c.wallet || 0}`))),
           h('div', { className: 'flex flex-wrap gap-2' }, topupPlans.map((tp) => h('button', { key: tp.id, type: 'button', onClick: () => setPending({ customer: c, plan: tp }), className: 'px-3 py-1.5 rounded-xl bg-[#faf6f0] border hover:bg-[#f0e8de]' }, `儲 $${tp.amount} 送 $${tp.bonus}`)))
         )),
         walletHistoryCustomer && h(WalletHistoryModal, { customer: customers.find((x) => x.id === walletHistoryCustomer.id) || walletHistoryCustomer, walletTxns, onClose: () => setWalletHistoryCustomer(null) }),
@@ -2991,6 +3012,8 @@
         ),
         h('div', { className: 'flex justify-between' }, h('span', null, `全店達標獎金（${st.storeBonusTriggered ? '已達標' : '未達標'}）`), h('span', null, `$${st.storeBonusAmt}`)),
         h('div', { className: 'flex justify-between' }, h('span', null, `個人滿額獎金（${st.personalTierLabel}）`), h('span', null, `$${st.personalBonusAmt}`)),
+        h('div', { className: 'flex justify-between' }, h('span', null, '底薪'), h('span', null, `$${Number(emp.baseSalary || 0)}`)),
+        h('div', { className: 'flex justify-between' }, h('span', null, '津貼'), h('span', null, `$${st.allowance || 0}`)),
         h('div', { className: 'flex justify-between pt-2 border-t font-black text-sm text-[#8c6b4f]' }, h('span', null, '預估薪資'), h('span', null, `$${st.totalPay}`))
       );
     }
@@ -3238,7 +3261,7 @@
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] flex gap-2' },
           h('input', { value: newName, onChange: (e) => setNewName(e.target.value), placeholder: '新增人員姓名', className: 'flex-1 rounded-xl border px-3 py-2' }),
-          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: newId('emp'), name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
+          h('button', { type: 'button', onClick: () => { if (!newName.trim()) return; setEmployees((p) => [...p, { id: newId('emp'), name: newName.trim(), role: 'designer', password: '0000', color: '#CDB4DB', baseSalary: 0, allowance: 0, commissionThreshold: 0, designatedRate: 35, nonDesignatedRate: 30, specialRates: [], showInCalendar: true, includeInPayroll: true, monthlyDaysOff: 0, annualLeaveDays: 0 }]); setNewName(''); }, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, '新增人員')
         ),
         h('div', { className: 'space-y-2.5' },
           employees.map((e) => h('div', { key: e.id, className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2.5' },
@@ -3249,6 +3272,8 @@
               h('input', { key: `pw_${e.id}`, type: 'password', defaultValue: e.password, title: '密碼至少 4 碼，離開欄位後儲存', onBlur: (ev) => { const v = ev.target.value; if (v.length < 4) { ev.target.value = e.password; return; } if (v !== e.password) setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, password: v } : x))); }, placeholder: '密碼（至少4碼）', className: 'w-28 rounded-lg border px-2 py-1' }),
               h('span', { className: 'text-[#9c826b]' }, '底薪'),
               h('input', { type: 'number', value: e.baseSalary || 0, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, baseSalary: Math.max(0, Number(ev.target.value || 0)) } : x))), className: 'w-20 rounded-lg border px-2 py-1' }),
+              h('span', { className: 'text-[#9c826b]' }, '津貼'),
+              h('input', { type: 'number', value: e.allowance || 0, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, allowance: Math.max(0, Number(ev.target.value || 0)) } : x))), className: 'w-20 rounded-lg border px-2 py-1' }),
               h('span', { className: 'text-[#9c826b]' }, '抽成門檻'),
               h('input', { type: 'number', value: e.commissionThreshold || 0, onChange: (ev) => setEmployees((p) => p.map((x) => (x.id === e.id ? { ...x, commissionThreshold: Math.max(0, Number(ev.target.value || 0)) } : x))), placeholder: '0為不設', className: 'w-20 rounded-lg border px-2 py-1' }),
               h('span', { className: 'text-[#9c826b]' }, '指定%'),
@@ -4221,7 +4246,7 @@
                 activeTab === 'month' && h(MonthCalendarView, { key: currentUser.id, selectedDate, setSelectedDate, employees: visibleEmployees, allEmployees: employees, appointments, daysOff, setDaysOff, currentUser, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
                 activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, currentUser, setDaysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); }, onCheckout: (a) => { setCheckoutApt(a); setActiveTab('checkout'); } }),
                 activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, walletTxns, setWalletTxns, lineTemplates, isAdmin, onDone: () => {} }),
-                activeTab === 'customers' && h(CustomersView, { customers, setCustomers, checkouts, employees, walletTxns }),
+                activeTab === 'customers' && h(CustomersView, { customers, setCustomers, checkouts, employees, walletTxns, isAdmin }),
                 activeTab === 'wallet' && h(WalletView, { customers, setCustomers, topupPlans, setTopupPlans, walletTxns, setWalletTxns, isAdmin }),
                 activeTab === 'ledger' && isAdmin && h(LedgerView, { ledger, setLedger }),
                 activeTab === 'payroll' && isAdmin && h(PayrollView, { employees, checkouts, promo, storeBonus, personalBonus }),
@@ -4246,6 +4271,7 @@
           lineTemplates,
           appointments,
           daysOff,
+          isAdmin,
           onClose: () => { setAptModalOpen(false); setEditingApt(null); },
           onSave: saveApt,
           onDelete: (id) => { setAppointments((p) => p.filter((a) => a.id !== id)); setAptModalOpen(false); setEditingApt(null); },
