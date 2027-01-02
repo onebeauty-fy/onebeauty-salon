@@ -513,6 +513,43 @@
       if (involved.length > 0) return { options: involved, fallback: false };
       return { options: emps, fallback: true };
     }
+    // 服務依分類分組（結帳新增項目用，比照預約畫面）：分類順序跟系統設定 categories 一致，
+    // 產品一律歸「產品」、沒分類歸「未分類」；categories 沒列到的分類依出現順序接在後面。空分類不顯示。
+    function groupServicesByCategory(services, categories) {
+      const list = Array.isArray(services) ? services : [];
+      const base = Array.isArray(categories) && categories.length > 0 ? categories : DEFAULT_CATEGORIES;
+      const order = [];
+      const map = new Map();
+      const ensure = (cat) => { if (!map.has(cat)) { map.set(cat, []); order.push(cat); } };
+      base.forEach(ensure);
+      list.forEach((srv) => {
+        const cat = srv && srv.isProduct ? '產品' : ((srv && srv.category) || '未分類');
+        ensure(cat);
+        map.get(cat).push(srv);
+      });
+      return order.filter((cat) => map.get(cat).length > 0).map((cat) => ({ cat, list: map.get(cat) }));
+    }
+    // 結帳新增項目自動帶入：現有項目（不含業績調整/退款偽項目，含拆帳第二位）全部同一個設計師
+    // 且指定狀態一致，才帶入該設計師+指定狀態；多位設計師、指定不一致、有人未選或沒有項目，一律空白不亂猜。
+    // 只用於結帳新增項目；預約畫面不預設設計師/指定的規則不變。
+    function inheritDesignerForNewItem(items) {
+      const blank = { designerId: '', isDesignated: false };
+      const real = (Array.isArray(items) ? items : []).filter((it) => it && !String(it.serviceName || '').startsWith('業績調整/退款'));
+      if (real.length === 0) return blank;
+      const ids = new Set();
+      const designated = new Set();
+      for (const it of real) {
+        const splits = Array.isArray(it.splits) && it.splits.length > 0 ? it.splits : [{ designerId: it.designerId, isDesignated: it.isDesignated }];
+        for (const sp of splits) {
+          const id = sp && sp.designerId ? String(sp.designerId) : '';
+          if (!id) return blank;
+          ids.add(id);
+          designated.add(Boolean(sp && sp.isDesignated));
+        }
+      }
+      if (ids.size !== 1 || designated.size !== 1) return blank;
+      return { designerId: [...ids][0], isDesignated: [...designated][0] };
+    }
     // 調整/退款：累計退款不超過原結帳總額；同步 payments（退款先退儲值）、subtotal 與儲值退回金額。
     function applyCheckoutAdjustment(chk, amount, designerId, reason) {
       const amt = Number(amount || 0);
@@ -2342,7 +2379,7 @@
       );
     }
 
-    function CheckoutView({ date, setDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, walletTxns, setWalletTxns, lineTemplates, isAdmin, onDone }) {
+    function CheckoutView({ date, setDate, employees, services, categories, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, walletTxns, setWalletTxns, lineTemplates, isAdmin, onDone }) {
       const [customerName, setCustomerName] = useState(checkoutApt?.customerName || '');
       const [items, setItems] = useState(() => checkoutApt?.items || []);
       const [lineDiscount, setLineDiscount] = useState(false);
@@ -2540,13 +2577,18 @@
             h('span', { className: 'text-[#6e5540]' }, '結帳項目'),
             h('button', { type: 'button', onClick: () => setAddOpen((v) => !v), className: 'px-2.5 py-1 rounded-lg bg-[#faf6f0] border text-[#8c6b4f]' }, '+ 新增項目')
           ),
-          addOpen && h('div', { className: 'flex flex-wrap gap-1.5 p-2 rounded-xl bg-[#faf6f0] border' },
-            services.map((s) => h('button', {
-              key: s.id,
-              type: 'button',
-              onClick: () => { setItems((p) => [...p, { id: newId('it'), serviceName: s.name, price: s.price, qty: 1, unitPrice: s.price, designerId: '', isDesignated: false, isProduct: Boolean(s.isProduct) }]); setAddOpen(false); },
-              className: 'px-2 py-1 rounded bg-white border text-[11px]',
-            }, `${s.name} ($${s.price})`))
+          addOpen && h('div', { className: 'space-y-2 p-2 rounded-xl bg-[#faf6f0] border' },
+            groupServicesByCategory(services, categories).map(({ cat, list }) => h('div', { key: cat, className: 'space-y-1' },
+              h('div', { className: 'text-[11px] font-black text-[#8c6b4f]' }, cat),
+              h('div', { className: 'flex flex-wrap gap-1.5' },
+                list.map((s) => h('button', {
+                  key: s.id,
+                  type: 'button',
+                  onClick: () => { const inherit = inheritDesignerForNewItem(items); setItems((p) => [...p, { id: newId('it'), serviceName: s.name, price: s.price, qty: 1, unitPrice: s.price, designerId: inherit.designerId, isDesignated: inherit.isDesignated, isProduct: Boolean(s.isProduct) }]); setAddOpen(false); },
+                  className: 'px-2 py-1 rounded bg-white border text-[11px]',
+                }, `${s.name} ($${s.price})`))
+              )
+            ))
           ),
           items.map((it, idx) => {
             const patchItem = (patch) => setItems((p) => p.map((x, i) => (i === idx ? applyItemPatch(x, patch) : x)));
@@ -4394,7 +4436,7 @@
                 activeTab === 'calendar' && h(PersonalCalendarView, { date: selectedDate, setDate: setSelectedDate, employees: visibleEmployees, appointments, daysOff, currentUser, setDaysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
                 activeTab === 'month' && h(MonthCalendarView, { key: currentUser.id, selectedDate, setSelectedDate, employees: visibleEmployees, allEmployees: employees, appointments, daysOff, setDaysOff, currentUser, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
                 activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, currentUser, setDaysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); }, onCheckout: (a) => { setCheckoutApt(a); setActiveTab('checkout'); } }),
-                activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, walletTxns, setWalletTxns, lineTemplates, isAdmin, onDone: () => {} }),
+                activeTab === 'checkout' && h(CheckoutView, { date: selectedDate, setDate: setSelectedDate, employees, services, categories, customers, setCustomers, appointments, setAppointments, checkouts, setCheckouts, checkoutApt, setCheckoutApt, walletTxns, setWalletTxns, lineTemplates, isAdmin, onDone: () => {} }),
                 activeTab === 'customers' && h(CustomersView, { customers, setCustomers, checkouts, employees, walletTxns, isAdmin }),
                 activeTab === 'wallet' && h(WalletView, { customers, setCustomers, topupPlans, setTopupPlans, walletTxns, setWalletTxns, isAdmin }),
                 activeTab === 'ledger' && isAdmin && h(LedgerView, { ledger, setLedger }),
