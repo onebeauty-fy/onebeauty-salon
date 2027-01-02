@@ -2671,17 +2671,20 @@
           h('button', { type: 'button', onClick: requestComplete, className: 'w-full py-2.5 rounded-xl bg-emerald-600 text-white font-black text-sm shadow' }, `完成結帳（已輸入 $${paySum} / 應付 $${total}）`)
         ),
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-2' },
-          h('div', { className: 'flex flex-wrap justify-between items-center gap-2' },
-            h('span', { className: 'font-black text-sm' }, `當日已結帳明細（${dayCheckouts.length} 筆）`),
-            h('div', { className: 'flex flex-wrap gap-2 text-[11px] text-[#6e5540]' },
-              h('span', null, `現金 $${payTotals.cash}`),
-              h('span', null, `LINE Pay $${payTotals.linePay}`),
-              h('span', null, `街口 $${payTotals.jko}`),
-              h('span', null, `轉帳 $${payTotals.transfer}`),
-              h('span', null, `儲值 $${payTotals.wallet}`),
-              h('span', { className: 'text-red-600' }, `LINE Pay 手續費（3%）-$${dayLinePay.fee}`),
-              h('span', { className: 'font-black text-[#8c6b4f]' }, `當日實收（扣手續費）$${dayTotalRev - dayLinePay.fee}`)
+          h('div', { className: 'font-black text-base' }, `當日已結帳明細（${dayCheckouts.length} 筆）`),
+          h('div', { className: 'grid grid-cols-3 gap-2' },
+            [['現金', payTotals.cash], ['LINE Pay', payTotals.linePay], ['街口', payTotals.jko], ['轉帳', payTotals.transfer], ['儲值', payTotals.wallet]].map(([label, amt]) => h('div', { key: label, className: 'rounded-xl bg-[#f7f1e8] border border-[#e6dcd0] px-3 py-2.5 text-center' },
+              h('div', { className: 'text-xs font-bold text-[#8c6b4f]' }, label),
+              h('div', { className: 'text-lg font-black text-[#4a3826] leading-tight' }, `$${amt}`)
+            )),
+            h('div', { className: 'rounded-xl bg-[#fdf0ec] border border-[#f0d5cc] px-3 py-2.5 text-center' },
+              h('div', { className: 'text-xs font-bold text-red-500' }, 'LINE Pay 手續費 3%'),
+              h('div', { className: 'text-lg font-black text-red-600 leading-tight' }, `-$${dayLinePay.fee}`)
             )
+          ),
+          h('div', { className: 'rounded-xl bg-[#8c6b4f] px-4 py-3 flex items-center justify-between' },
+            h('span', { className: 'text-sm font-bold text-[#f3e7d7]' }, '當日實收（扣手續費）'),
+            h('span', { className: 'text-2xl font-black text-white' }, `$${dayTotalRev - dayLinePay.fee}`)
           ),
           dayCheckouts.map((c) => h('div', { key: c.id, className: 'p-3 rounded-xl bg-[#fcfaf7] border flex flex-wrap justify-between items-center gap-2' },
             h('div', { className: 'space-y-1' },
