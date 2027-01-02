@@ -1280,15 +1280,16 @@
     function calcEmpStats(emp, checkouts, promo, storeBonus, personalBonus) {
       let sales = 0;
       let rawCommission = 0;
-      let designatedCount = 0;
+      // 筆數按結帳單去重：同一張單多個項目只算 1 筆（金額/抽成仍逐項加總）。
+      const designatedCheckoutIds = new Set();
       let designatedSales = 0;
       let designatedCommission = 0;
-      let nonDesignatedCount = 0;
+      const nonDesignatedCheckoutIds = new Set();
       let nonDesignatedSales = 0;
       let nonDesignatedCommission = 0;
-      let specialCount = 0;
+      const specialCheckoutIds = new Set();
       let specialCommission = 0;
-      let promoCount = 0;
+      const promoCheckoutIds = new Set();
       let promoCommission = 0;
       let designerDiscountDeduct = 0;
 
@@ -1298,7 +1299,8 @@
         0
       );
 
-      safeCheckouts.forEach((c) => {
+      safeCheckouts.forEach((c, checkoutIdx) => {
+        const checkoutKey = c.id || `idx-${checkoutIdx}`;
         const inPromo = Boolean(promo?.enabled && promo.startDate && promo.endDate && promo.startDate <= promo.endDate && c.date >= promo.startDate && c.date <= promo.endDate);
         const srvItems = (Array.isArray(c.items) ? c.items : []).filter((i) => !i.isProduct);
         // 拆帳項目只算自己那一份金額；舊紀錄沒有 splits 時等同整項。
@@ -1320,17 +1322,17 @@
           rawCommission += amt;
 
           if (inPromo) {
-            promoCount += 1;
+            promoCheckoutIds.add(checkoutKey);
             promoCommission += amt;
           } else if (special) {
-            specialCount += 1;
+            specialCheckoutIds.add(checkoutKey);
             specialCommission += amt;
           } else if (it.isDesignated) {
-            designatedCount += 1;
+            designatedCheckoutIds.add(checkoutKey);
             designatedSales += price;
             designatedCommission += amt;
           } else {
-            nonDesignatedCount += 1;
+            nonDesignatedCheckoutIds.add(checkoutKey);
             nonDesignatedSales += price;
             nonDesignatedCommission += amt;
           }
@@ -1396,10 +1398,10 @@
         thresholdApplied,
         overThresholdSales,
         commission,
-        designatedCount, designatedSales, designatedCommission,
-        nonDesignatedCount, nonDesignatedSales, nonDesignatedCommission,
-        specialCount, specialCommission,
-        promoCount, promoCommission,
+        designatedCount: designatedCheckoutIds.size, designatedSales, designatedCommission,
+        nonDesignatedCount: nonDesignatedCheckoutIds.size, nonDesignatedSales, nonDesignatedCommission,
+        specialCount: specialCheckoutIds.size, specialCommission,
+        promoCount: promoCheckoutIds.size, promoCommission,
         storeTotal, storeBonusTriggered, storeBonusAmt,
         personalBonusAmt, personalTierLabel,
         totalPay: Number(emp.baseSalary || 0) + allowance + commission + storeBonusAmt + personalBonusAmt,
@@ -1407,13 +1409,15 @@
     }
 
     function calcEmpDailySummary(emp, dayCheckouts) {
-      let designatedCount = 0;
+      // 筆數按結帳單去重：同一張單多個項目只算 1 筆。
+      const designatedCheckoutIds = new Set();
       let designatedSales = 0;
-      let nonDesignatedCount = 0;
+      const nonDesignatedCheckoutIds = new Set();
       let nonDesignatedSales = 0;
       let discountDeduct = 0;
 
-      (Array.isArray(dayCheckouts) ? dayCheckouts : []).forEach((c) => {
+      (Array.isArray(dayCheckouts) ? dayCheckouts : []).forEach((c, checkoutIdx) => {
+        const checkoutKey = c.id || `idx-${checkoutIdx}`;
         const srvItems = (Array.isArray(c.items) ? c.items : []).filter((i) => !i.isProduct);
         // 拆帳項目只算自己那一份金額；舊紀錄沒有 splits 時等同整項。
         const myEntries = [];
@@ -1426,10 +1430,10 @@
         myEntries.forEach((it) => {
           const price = Number(it.price || 0);
           if (it.isDesignated) {
-            designatedCount += 1;
+            designatedCheckoutIds.add(checkoutKey);
             designatedSales += price;
           } else {
-            nonDesignatedCount += 1;
+            nonDesignatedCheckoutIds.add(checkoutKey);
             nonDesignatedSales += price;
           }
         });
@@ -1445,9 +1449,9 @@
 
       const rawTotal = designatedSales + nonDesignatedSales;
       return {
-        designatedCount,
+        designatedCount: designatedCheckoutIds.size,
         designatedSales,
-        nonDesignatedCount,
+        nonDesignatedCount: nonDesignatedCheckoutIds.size,
         nonDesignatedSales,
         discountDeduct,
         rawTotal,
