@@ -141,7 +141,7 @@
     const STORAGE_KEY = 'one_beauty_salon_v1';
     const SESSION_USER_KEY = 'one_beauty_salon_user_id_v1';
     const BACKUP_KEY = 'one_beauty_salon_backup_v1';
-    const DATA_FIELDS = ['employees', 'services', 'categories', 'customers', 'topupPlans', 'appointments', 'checkouts', 'daysOff', 'ledger', 'walletTxns', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates', 'partnerSettings', 'deletedIds'];
+    const DATA_FIELDS = ['employees', 'services', 'categories', 'customers', 'topupPlans', 'appointments', 'checkouts', 'daysOff', 'ledger', 'walletTxns', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates', 'partnerSettings', 'reportPin', 'deletedIds'];
     const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
     const clampNum = (v, min, max) => {
       const n = Number(v);
@@ -250,6 +250,46 @@
       }
       return { percents, floralNetByMonth };
     }
+    // 營運報表數字密碼：只存 SHA-256 hash（加固定 salt），不存明文。
+    // 舊資料無此欄位時 hash 為空字串＝未設密碼，不產生 undefined。
+    function normalizeReportPin(v) {
+      const src = isPlainObject(v) ? v : {};
+      const hash = strField(src.hash).toLowerCase();
+      // scope：'computer'＝僅電腦（筆電/桌機）需要密碼，手機/平板免輸（預設）；'all'＝所有裝置都需要。
+      // 舊格式只有 { hash } 時補 'computer'，不產生 undefined，canonical 化後同步一次即收斂。
+      return { hash: /^[a-f0-9]{64}$/.test(hash) ? hash : '', scope: src.scope === 'all' ? 'all' : 'computer' };
+    }
+    // 裝置判斷：手機/平板（行動 UA 或觸控為主）回 false 免密碼；筆電/桌機回 true 要密碼。
+    // 不確定時保守回 true（要求密碼）。env 參數供測試模擬，平常不傳、用瀏覽器實際特徵。
+    // 注意：這靠瀏覽器特徵判斷，懂技術者可偽裝成手機繞過，屬方便+防順手看，非真安全。
+    function isComputerDevice(env) {
+      const nav = (env && env.navigator) || (typeof navigator !== 'undefined' ? navigator : {});
+      const win = (env && env.window) || (typeof window !== 'undefined' ? window : null);
+      const scr = (env && env.screen) || (win && win.screen) || {};
+      const ua = String(nav.userAgent || '');
+      const maxTouch = Number(nav.maxTouchPoints || 0) || 0;
+      const match = (q) => { try { return Boolean(win && win.matchMedia && win.matchMedia(q).matches); } catch (_) { return false; } };
+      const coarse = env && typeof env.pointerCoarse === 'boolean' ? env.pointerCoarse : match('(pointer: coarse)');
+      const fine = env && typeof env.pointerFine === 'boolean' ? env.pointerFine : match('(pointer: fine)');
+      const width = Number(scr.width || (win && win.innerWidth) || 0) || 0;
+      // 手機/平板 UA（含 Android 平板）→ 免密碼
+      if (/Android|webOS|iPhone|iPod|iPad|BlackBerry|IEMobile|Opera Mini|Tablet|PlayBook|Silk|Mobile/i.test(ua)) return false;
+      // iPad 桌面模式：UA 像 Mac，但多點觸控＋粗指標 → 視為平板免密碼
+      if (/Macintosh|Mac OS X/i.test(ua) && maxTouch > 1 && coarse) return false;
+      // ChromeOS 平板：觸控為主 → 免密碼
+      if (/CrOS/i.test(ua) && maxTouch > 0 && coarse && !fine) return false;
+      // 無桌面 UA、觸控為主、螢幕不大 → 視為行動裝置免密碼
+      const desktopUa = /Windows NT|Macintosh|Mac OS X|X11|Linux|CrOS/i.test(ua);
+      if (!desktopUa && coarse && !fine && maxTouch > 0 && width > 0 && width <= 1024) return false;
+      // 其餘（Windows/Mac/Linux 筆電桌機，含觸控筆電：滑鼠細指標為主）與不確定情況 → 電腦，要密碼
+      return true;
+    }
+    async function hashReportPin(pin) {
+      const text = 'one-beauty-report-pin-v1:' + String(pin || '');
+      if (!window.crypto || !window.crypto.subtle) throw new Error('此瀏覽器不支援安全加密，請用 Safari/Chrome 開啟系統網址再試。');
+      const buf = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
     function sanitizeItems(items) {
       if (!Array.isArray(items)) return [];
       return items.filter(isPlainObject).map((it) => {
@@ -348,7 +388,7 @@
           out[k] = Array.isArray(v) ? v.map(strField).filter(Boolean) : [];
         } else if (k === 'deletedIds') {
           out[k] = normalizeDeletedIds(v);
-        } else if (k === 'promo' || k === 'storeBonus' || k === 'personalBonus' || k === 'lineTemplates' || k === 'partnerSettings') {
+        } else if (k === 'promo' || k === 'storeBonus' || k === 'personalBonus' || k === 'lineTemplates' || k === 'partnerSettings' || k === 'reportPin') {
           if (!isPlainObject(v)) return;
           const o = stripUndefined(v);
           if (k === 'promo') { o.enabled = Boolean(o.enabled); o.name = strField(o.name); o.startDate = strField(o.startDate); o.endDate = strField(o.endDate); o.rate = clampNum(o.rate, 0, 100); }
@@ -359,7 +399,7 @@
             o.extraStep = Math.max(0, numField(o.extraStep)); o.extraBonus = Math.max(0, numField(o.extraBonus));
           }
           if (k === 'lineTemplates') { o.remind = strField(o.remind); o.balance = strField(o.balance); }
-          out[k] = k === 'partnerSettings' ? normalizePartnerSettings(o) : o;
+          out[k] = k === 'partnerSettings' ? normalizePartnerSettings(o) : (k === 'reportPin' ? normalizeReportPin(o) : o);
         } else {
           out[k] = Array.isArray(v) ? v.map((rec) => sanitizeRecord(k, rec)).filter(Boolean) : [];
         }
@@ -374,7 +414,7 @@
       return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
     }
     const COLLECTION_FIELDS = ['customers', 'appointments', 'checkouts', 'daysOff', 'ledger', 'walletTxns'];
-    const SETTING_FIELDS = ['employees', 'services', 'categories', 'topupPlans', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates', 'partnerSettings'];
+    const SETTING_FIELDS = ['employees', 'services', 'categories', 'topupPlans', 'promo', 'storeBonus', 'personalBonus', 'lineTemplates', 'partnerSettings', 'reportPin'];
     function tombstoneSet(list) {
       return new Set(normalizeDeletedIds(list).map((x) => x.id));
     }
@@ -871,6 +911,7 @@
       { id: 'tp_3', amount: 10000, bonus: 1500 },
     ];
     const DEFAULT_PARTNER_SETTINGS = { percents: {}, floralNetByMonth: {} };
+    const DEFAULT_REPORT_PIN = { hash: '', scope: 'computer' };
     const DEFAULT_PROMO = { enabled: false, name: '過年檔期 6 抽', startDate: '2026-01-20', endDate: '2026-02-05', rate: 60 };
     const DEFAULT_STORE_BONUS = { enabled: true, threshold: 100000, bonusRate: 5 };
     const DEFAULT_PERSONAL_BONUS = {
@@ -941,6 +982,7 @@
         personalBonus: DEFAULT_PERSONAL_BONUS,
         lineTemplates: DEFAULT_LINE_TEMPLATES,
         partnerSettings: DEFAULT_PARTNER_SETTINGS,
+        reportPin: DEFAULT_REPORT_PIN,
       };
       const out = {};
       DATA_FIELDS.forEach((field) => {
@@ -956,6 +998,7 @@
             out[field] = { ...out[field], tiers: DEFAULT_PERSONAL_BONUS.tiers };
           }
           if (field === 'partnerSettings') out[field] = normalizePartnerSettings(out[field]);
+          if (field === 'reportPin') out[field] = normalizeReportPin(out[field]);
           return;
         }
         let v = Array.isArray(d[field]) ? d[field] : null;
@@ -3067,8 +3110,41 @@
       );
     }
 
-    function ReportsView({ checkouts, walletTxns, ledger, employees, promo, storeBonus, personalBonus, partnerSettings, setPartnerSettings, isAdmin, onGoLedger }) {
+    function ReportsView({ checkouts, walletTxns, ledger, employees, promo, storeBonus, personalBonus, partnerSettings, setPartnerSettings, reportPin, isAdmin, onGoLedger }) {
       const [month, setMonth] = useState(currentMonthStr());
+      // 報表密碼鎖：解鎖狀態只存記憶體（元件切頁即卸載），離開報表頁或重新整理都要重輸。
+      const reportPinCfg = normalizeReportPin(reportPin);
+      const reportPinHash = reportPinCfg.hash;
+      const reportIsComputer = isComputerDevice();
+      const reportNeedsPin = Boolean(reportPinHash) && (reportPinCfg.scope === 'all' || reportIsComputer);
+      const [reportUnlocked, setReportUnlocked] = useState(false);
+      const [pinInput, setPinInput] = useState('');
+      const [pinError, setPinError] = useState('');
+      const [pinFailCount, setPinFailCount] = useState(0);
+      const [pinLockedUntil, setPinLockedUntil] = useState(0);
+      const tryUnlockReport = async () => {
+        const now = Date.now();
+        if (now < pinLockedUntil) { setPinError(`輸入錯誤次數過多，請 ${Math.ceil((pinLockedUntil - now) / 1000)} 秒後再試。`); return; }
+        if (!/^\d{4,8}$/.test(pinInput)) { setPinError('請輸入 4-8 位數字密碼。'); return; }
+        try {
+          const hash = await hashReportPin(pinInput);
+          if (hash === reportPinHash) {
+            setReportUnlocked(true); setPinInput(''); setPinError(''); setPinFailCount(0);
+          } else {
+            const fails = pinFailCount + 1;
+            setPinFailCount(fails); setPinInput('');
+            if (fails >= 3) {
+              const waitSec = Math.min(60, 10 * (fails - 2));
+              setPinLockedUntil(now + waitSec * 1000);
+              setPinError(`密碼錯誤（已錯誤 ${fails} 次），請 ${waitSec} 秒後再試。`);
+            } else {
+              setPinError(`密碼錯誤，請再試一次（已錯誤 ${fails} 次）。`);
+            }
+          }
+        } catch (err) {
+          setPinError(err && err.message ? err.message : '驗證失敗，請再試一次。');
+        }
+      };
       const list = useMemo(() => checkouts.filter((c) => (c.date || '').startsWith(month)), [checkouts, month]);
       const totalRev = list.reduce((s, c) => s + Number(c.total || 0), 0);
       const grossRev = list.reduce((s, c) => s + checkoutGrossAmount(c), 0);
@@ -3122,8 +3198,31 @@
           return { ...cfg, percents: { ...cfg.percents, [row.id]: val } };
         });
       };
+      if (reportNeedsPin && !reportUnlocked) {
+        return h('div', { className: 'max-w-sm mx-auto mt-10 bg-white p-6 rounded-2xl border border-[#e6dcd0] space-y-3 text-xs font-bold' },
+          h('div', { className: 'text-center space-y-1' },
+            h('div', { className: 'text-3xl' }, '🔒'),
+            h('div', { className: 'font-black text-base' }, '營運報表已上鎖'),
+            h('div', { className: 'text-[#9c826b]' }, reportPinCfg.scope === 'all' ? '所有裝置都需要密碼，請輸入數字密碼查看報表' : '目前裝置判定為電腦，請輸入數字密碼查看報表（手機免輸）')
+          ),
+          h('input', {
+            type: 'password', inputMode: 'numeric', autoComplete: 'off', maxLength: 8,
+            value: pinInput, placeholder: '4-8 位數字密碼',
+            onChange: (e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 8)),
+            onKeyDown: (e) => { if (e.key === 'Enter') tryUnlockReport(); },
+            className: 'w-full rounded-xl border px-3 py-2.5 text-center text-lg tracking-[0.4em]'
+          }),
+          pinError && h('div', { className: 'text-red-500 text-center' }, pinError),
+          h('button', { type: 'button', onClick: tryUnlockReport, className: 'w-full py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black' }, '解鎖查看報表'),
+          h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed text-center' }, '忘記密碼時，管理員可到「系統設定」直接重設，不需舊密碼。')
+        );
+      }
       return h('div', { className: 'space-y-4 text-xs font-bold' },
-        h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center' }, h('span', { className: 'font-black text-sm' }, '營運報表月份'), h('input', { type: 'month', value: month, onChange: (e) => { if (e.target.value) setMonth(e.target.value); }, className: 'rounded-xl border px-3 py-1.5' })),
+        !reportPinHash && h('div', { className: 'bg-amber-50 border border-amber-200 text-amber-800 p-3 rounded-2xl leading-relaxed' }, '尚未設定營運報表密碼：共用裝置登入管理員帳號時，任何人都能看到報表。可到「系統設定」設定 4-8 位數字密碼（建議 6 位以上）。'),
+        reportPinHash && h('div', { className: 'text-[11px] text-[#9c826b]' }, reportPinCfg.scope === 'all'
+          ? '🔒 報表密碼適用所有裝置（目前裝置：' + (reportIsComputer ? '電腦' : '手機/平板') + '）。'
+          : (reportIsComputer ? '🔒 目前裝置判定為電腦，進入報表需要密碼（手機免輸）。' : '📱 目前裝置判定為手機/平板，免輸密碼直接看報表（僅電腦需要密碼）。')),
+        h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center gap-2' }, h('span', { className: 'font-black text-sm' }, '營運報表月份'), h('span', { className: 'flex items-center gap-2' }, reportNeedsPin && h('button', { type: 'button', onClick: () => { setReportUnlocked(false); setPinInput(''); setPinError(''); }, className: 'px-3 py-1.5 rounded-xl border font-black' }, '🔒 上鎖'), h('input', { type: 'month', value: month, onChange: (e) => { if (e.target.value) setMonth(e.target.value); }, className: 'rounded-xl border px-3 py-1.5' }))),
         h('div', { className: 'grid grid-cols-2 gap-3' },
           h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '本月總營收（折抵前）'), h('div', { className: 'text-xl font-black' }, `$${grossRev}`), h('div', { className: 'text-[11px] text-[#9c826b] mt-0.5' }, `實際收款（折抵後）$${totalRev}`)),
           h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '結帳筆數'), h('div', { className: 'text-xl font-black' }, `${list.length} 筆`))
@@ -3415,7 +3514,7 @@
       return rows;
     }
 
-    function SettingsView({ services, setServices, categories, setCategories, topupPlans, setTopupPlans, lineTemplates, setLineTemplates, customers, setCustomers, checkouts, employees, onExportData, onImportData }) {
+    function SettingsView({ services, setServices, categories, setCategories, topupPlans, setTopupPlans, lineTemplates, setLineTemplates, customers, setCustomers, checkouts, employees, reportPin, setReportPin, onExportData, onImportData }) {
       const [name, setName] = useState('');
       const [price, setPrice] = useState('');
       const [duration, setDuration] = useState('60');
@@ -3428,6 +3527,26 @@
       const [pendingDeleteCat, setPendingDeleteCat] = useState(null);
       const [pendingResetLineTemplates, setPendingResetLineTemplates] = useState(false);
       const [pendingImport, setPendingImport] = useState(null);
+      const [pinNew, setPinNew] = useState('');
+      const [pinConfirm, setPinConfirm] = useState('');
+      const [pinNotice, setPinNotice] = useState('');
+      const [pendingRemovePin, setPendingRemovePin] = useState(false);
+      const reportPinCfg = normalizeReportPin(reportPin);
+      const reportPinSet = Boolean(reportPinCfg.hash);
+      const settingsIsComputer = isComputerDevice();
+      const setReportPinScope = (scope) => { if (typeof setReportPin === 'function') setReportPin((prev) => ({ ...normalizeReportPin(prev), scope: scope === 'all' ? 'all' : 'computer' })); };
+      const saveReportPin = async () => {
+        if (!/^\d{4,8}$/.test(pinNew)) { setPinNotice('密碼需為 4-8 位數字（建議 6 位以上）。'); return; }
+        if (pinNew !== pinConfirm) { setPinNotice('兩次輸入的密碼不一致，請重新輸入。'); return; }
+        try {
+          const hash = await hashReportPin(pinNew);
+          if (typeof setReportPin === 'function') setReportPin((prev) => ({ hash, scope: normalizeReportPin(prev).scope }));
+          setPinNew(''); setPinConfirm('');
+          setPinNotice('營運報表密碼已設定（適用範圍：' + (reportPinCfg.scope === 'all' ? '所有裝置' : '僅電腦，手機免輸') + '），離開報表頁即重新上鎖。');
+        } catch (err) {
+          setPinNotice(err && err.message ? err.message : '設定失敗，請再試一次。');
+        }
+      };
       const [importError, setImportError] = useState('');
       const [exportNotice, setExportNotice] = useState('');
       const importFileRef = useRef(null);
@@ -3506,6 +3625,34 @@
       };
 
       return h('div', { className: 'space-y-4 text-xs font-bold' },
+        h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
+          h('div', { className: 'font-black text-sm' }, '🔒 營運報表密碼'),
+          h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, reportPinSet
+            ? '目前已設定密碼：離開報表頁或重新整理即重新上鎖。兩位管理員共用同一組密碼。忘記密碼時可在此直接重設，不需舊密碼。'
+            : '尚未設定：共用裝置（如公司筆電）登入管理員帳號時，任何人都能打開營運報表。設定 4-8 位數字密碼後，進入報表需先解鎖（建議 6 位以上）。'),
+          h('div', { className: 'space-y-1.5' },
+            h('div', null, '密碼適用範圍'),
+            h('div', { className: 'flex flex-wrap gap-2' },
+              h('button', { type: 'button', onClick: () => setReportPinScope('computer'), className: 'px-3 py-2 rounded-xl border font-black ' + (reportPinCfg.scope === 'computer' ? 'bg-[#8c6b4f] text-white border-[#8c6b4f]' : 'bg-white') }, '僅電腦需要密碼（手機免輸）'),
+              h('button', { type: 'button', onClick: () => setReportPinScope('all'), className: 'px-3 py-2 rounded-xl border font-black ' + (reportPinCfg.scope === 'all' ? 'bg-[#8c6b4f] text-white border-[#8c6b4f]' : 'bg-white') }, '所有裝置都需要')
+            ),
+            h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, '目前這台裝置判定為：' + (settingsIsComputer ? '電腦（筆電/桌機）' : '手機/平板') + '。裝置判斷靠瀏覽器特徵，懂技術者可偽裝成手機繞過，屬方便＋防順手看，不是真安全。')
+          ),
+          h('div', { className: 'flex flex-wrap gap-2' },
+            h('input', { type: 'password', inputMode: 'numeric', autoComplete: 'new-password', maxLength: 8, value: pinNew, placeholder: reportPinSet ? '新密碼（4-8 位數字）' : '設定密碼（4-8 位數字）', onChange: (e) => setPinNew(e.target.value.replace(/\D/g, '').slice(0, 8)), className: 'flex-1 min-w-[140px] rounded-xl border px-3 py-2' }),
+            h('input', { type: 'password', inputMode: 'numeric', autoComplete: 'new-password', maxLength: 8, value: pinConfirm, placeholder: '再輸入一次確認', onChange: (e) => setPinConfirm(e.target.value.replace(/\D/g, '').slice(0, 8)), className: 'flex-1 min-w-[140px] rounded-xl border px-3 py-2' }),
+            h('button', { type: 'button', onClick: saveReportPin, className: 'px-4 py-2 rounded-xl bg-[#8c6b4f] text-white font-black' }, reportPinSet ? '變更密碼' : '設定密碼'),
+            reportPinSet && h('button', { type: 'button', onClick: () => setPendingRemovePin(true), className: 'px-4 py-2 rounded-xl bg-red-50 text-red-600 border border-red-200 font-black' }, '移除密碼')
+          ),
+          pinNotice && h('div', { className: 'text-[#8c6b4f]' }, pinNotice),
+          pendingRemovePin && h(ConfirmModal, {
+            title: '確定移除營運報表密碼？',
+            desc: '移除後，登入管理員帳號的裝置可直接打開營運報表，不需輸入密碼。',
+            strongLabel: '我確認要移除報表密碼，不是誤觸。',
+            onCancel: () => setPendingRemovePin(false),
+            onConfirm: () => { if (typeof setReportPin === 'function') setReportPin((prev) => ({ hash: '', scope: normalizeReportPin(prev).scope })); setPendingRemovePin(false); setPinNotice('營運報表密碼已移除。'); },
+          })
+        ),
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
           h('div', { className: 'font-black text-sm' }, '服務項目與產品管理'),
           h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, '每個服務可設定操作時間（分鐘），新增預約選項目時結束時間會自動依操作時間加總帶入，也可再手動調整。產品不計入預估時間；沒設定過的項目以 60 分鐘計算，設 0 分鐘則不計時。'),
@@ -3721,6 +3868,7 @@
       const [personalBonus, setPersonalBonus] = useState(() => ({ ...DEFAULT_PERSONAL_BONUS, ...(isPlainObject(init?.personalBonus) ? init.personalBonus : {}), tiers: Array.isArray(init?.personalBonus?.tiers) ? init.personalBonus.tiers : DEFAULT_PERSONAL_BONUS.tiers }));
       const [lineTemplates, setLineTemplates] = useState(() => (init?.lineTemplates ? { ...DEFAULT_LINE_TEMPLATES, ...init.lineTemplates } : DEFAULT_LINE_TEMPLATES));
       const [partnerSettings, setPartnerSettings] = useState(() => normalizePartnerSettings(init?.partnerSettings));
+      const [reportPin, setReportPin] = useState(() => normalizeReportPin(init?.reportPin));
       const [deletedIds, setDeletedIds] = useState(() => normalizeDeletedIds(init?.deletedIds));
 
       const [currentUser, setCurrentUser] = useState(null);
@@ -3746,7 +3894,7 @@
       const dirtyLocalRef = useRef(false);
       const prevIdsRef = useRef(null);
 
-      const buildPayload = () => ({ employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, walletTxns, promo, storeBonus, personalBonus, lineTemplates, partnerSettings, deletedIds });
+      const buildPayload = () => ({ employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, walletTxns, promo, storeBonus, personalBonus, lineTemplates, partnerSettings, reportPin, deletedIds });
       payloadRef.current = buildPayload();
 
       const applyData = (raw, options) => {
@@ -3786,6 +3934,7 @@
         }
         if (isPlainObject(d.lineTemplates)) { next.lineTemplates = { ...DEFAULT_LINE_TEMPLATES, ...d.lineTemplates }; setLineTemplates(next.lineTemplates); }
         if (isPlainObject(d.partnerSettings)) { next.partnerSettings = normalizePartnerSettings(d.partnerSettings); setPartnerSettings(next.partnerSettings); }
+        if (isPlainObject(d.reportPin)) { next.reportPin = normalizeReportPin(d.reportPin); setReportPin(next.reportPin); }
         payloadRef.current = next;
         return next;
       };
@@ -4047,7 +4196,7 @@
         };
         saveTimerRef.current = setTimeout(() => attemptSave(0), 450);
         return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
-      }, [initialLoaded, cloudWriteEnabled, employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, walletTxns, promo, storeBonus, personalBonus, lineTemplates, partnerSettings, deletedIds]);
+      }, [initialLoaded, cloudWriteEnabled, employees, services, categories, customers, topupPlans, appointments, checkouts, daysOff, ledger, walletTxns, promo, storeBonus, personalBonus, lineTemplates, partnerSettings, reportPin, deletedIds]);
 
       // 刪除自動記錄墓碑：任一紀錄集合少了 id，就把該 id 記入 deletedIds 隨資料同步。
       useEffect(() => {
@@ -4251,9 +4400,9 @@
                 activeTab === 'ledger' && isAdmin && h(LedgerView, { ledger, setLedger }),
                 activeTab === 'payroll' && isAdmin && h(PayrollView, { employees, checkouts, promo, storeBonus, personalBonus }),
                 activeTab === 'myPerformance' && h(MyPerformanceView, { currentUser, checkouts, promo, storeBonus, personalBonus }),
-                activeTab === 'reports' && isAdmin && h(ReportsView, { checkouts, walletTxns, ledger, employees, promo, storeBonus, personalBonus, partnerSettings, setPartnerSettings, isAdmin, onGoLedger: () => setActiveTab('ledger') }),
+                activeTab === 'reports' && isAdmin && h(ReportsView, { checkouts, walletTxns, ledger, employees, promo, storeBonus, personalBonus, partnerSettings, setPartnerSettings, reportPin, isAdmin, onGoLedger: () => setActiveTab('ledger') }),
                 activeTab === 'staff' && isAdmin && h(StaffView, { employees, setEmployees, daysOff, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus, currentUserId: currentUser.id }),
-                activeTab === 'settings' && isAdmin && h(SettingsView, { services, setServices, categories, setCategories, topupPlans, setTopupPlans, lineTemplates, setLineTemplates, customers, setCustomers, checkouts, employees, onExportData: exportData, onImportData: importData })
+                activeTab === 'settings' && isAdmin && h(SettingsView, { services, setServices, categories, setCategories, topupPlans, setTopupPlans, lineTemplates, setLineTemplates, customers, setCustomers, checkouts, employees, reportPin, setReportPin, onExportData: exportData, onImportData: importData })
               )
             )
           )
