@@ -3155,41 +3155,66 @@
       );
     }
 
-    function ReportsView({ checkouts, walletTxns, ledger, employees, promo, storeBonus, personalBonus, partnerSettings, setPartnerSettings, reportPin, isAdmin, onGoLedger }) {
-      const [month, setMonth] = useState(currentMonthStr());
-      // 報表密碼鎖：解鎖狀態只存記憶體（元件切頁即卸載），離開報表頁或重新整理都要重輸。
-      const reportPinCfg = normalizeReportPin(reportPin);
-      const reportPinHash = reportPinCfg.hash;
-      const reportIsComputer = isComputerDevice();
-      const reportNeedsPin = Boolean(reportPinHash) && (reportPinCfg.scope === 'all' || reportIsComputer);
-      const [reportUnlocked, setReportUnlocked] = useState(false);
+
+    // 敏感頁面密碼鎖：同一組數字密碼鎖營運報表/日記帳/業績薪酬/系統設定/人員管理。
+    // 解鎖狀態只存 App 記憶體，敏感頁間切換不用重輸；切到非敏感頁、閒置 5 分鐘、重新整理即重鎖。
+    const SENSITIVE_TABS = ['reports', 'ledger', 'payroll', 'settings', 'staff'];
+    const SENSITIVE_TAB_LABELS = { reports: '營運報表', ledger: '日記帳', payroll: '業績薪酬', settings: '系統設定', staff: '人員管理' };
+    function sensitiveNeedsPin(reportPin, isComputer) {
+      const cfg = normalizeReportPin(reportPin);
+      return Boolean(cfg.hash) && (cfg.scope === 'all' || isComputer);
+    }
+    function SensitivePinLock({ pageLabel, reportPin, isComputer, onUnlock }) {
+      const cfg = normalizeReportPin(reportPin);
       const [pinInput, setPinInput] = useState('');
       const [pinError, setPinError] = useState('');
       const [pinFailCount, setPinFailCount] = useState(0);
       const [pinLockedUntil, setPinLockedUntil] = useState(0);
-      const tryUnlockReport = async () => {
+      const tryUnlock = async () => {
         const now = Date.now();
         if (now < pinLockedUntil) { setPinError(`輸入錯誤次數過多，請 ${Math.ceil((pinLockedUntil - now) / 1000)} 秒後再試。`); return; }
         if (!/^\d{4,8}$/.test(pinInput)) { setPinError('請輸入 4-8 位數字密碼。'); return; }
         try {
           const hash = await hashReportPin(pinInput);
-          if (hash === reportPinHash) {
-            setReportUnlocked(true); setPinInput(''); setPinError(''); setPinFailCount(0);
-          } else {
+          if (hash === cfg.hash) { setPinInput(''); setPinError(''); setPinFailCount(0); onUnlock(); }
+          else {
             const fails = pinFailCount + 1;
             setPinFailCount(fails); setPinInput('');
             if (fails >= 3) {
               const waitSec = Math.min(60, 10 * (fails - 2));
               setPinLockedUntil(now + waitSec * 1000);
               setPinError(`密碼錯誤（已錯誤 ${fails} 次），請 ${waitSec} 秒後再試。`);
-            } else {
-              setPinError(`密碼錯誤，請再試一次（已錯誤 ${fails} 次）。`);
-            }
+            } else setPinError(`密碼錯誤，請再試一次（已錯誤 ${fails} 次）。`);
           }
-        } catch (err) {
-          setPinError(err && err.message ? err.message : '驗證失敗，請再試一次。');
-        }
+        } catch (err) { setPinError(err && err.message ? err.message : '驗證失敗，請再試一次。'); }
       };
+      return h('div', { className: 'max-w-sm mx-auto mt-10 bg-white p-6 rounded-2xl border border-[#e6dcd0] space-y-3 text-xs font-bold' },
+        h('div', { className: 'text-center space-y-1' },
+          h('div', { className: 'text-3xl' }, '🔒'),
+          h('div', { className: 'font-black text-base' }, `${pageLabel}已上鎖`),
+          h('div', { className: 'text-[#9c826b] leading-relaxed' }, cfg.scope === 'all'
+            ? '敏感頁面（營運報表/日記帳/業績薪酬/系統設定/人員管理）在所有裝置都需要密碼，請輸入數字密碼。'
+            : '目前裝置判定為電腦，敏感頁面（營運報表/日記帳/業績薪酬/系統設定/人員管理）需要密碼（手機免輸）。')
+        ),
+        h('input', {
+          type: 'password', inputMode: 'numeric', autoComplete: 'off', maxLength: 8,
+          value: pinInput, placeholder: '4-8 位數字密碼',
+          onChange: (e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 8)),
+          onKeyDown: (e) => { if (e.key === 'Enter') tryUnlock(); },
+          className: 'w-full rounded-xl border px-3 py-2.5 text-center text-lg tracking-[0.4em]'
+        }),
+        pinError && h('div', { className: 'text-red-500 text-center' }, pinError),
+        h('button', { type: 'button', onClick: tryUnlock, className: 'w-full py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black' }, `解鎖查看${pageLabel}`),
+        h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed text-center' }, cfg.scope === 'all'
+          ? '忘記密碼時請聯絡管理員處理（所有裝置模式下無法自行進系統設定重設）。'
+          : '忘記密碼時，用手機（免輸密碼）進「系統設定」可直接重設，不需舊密碼。')
+      );
+    }
+    function ReportsView({ checkouts, walletTxns, ledger, employees, promo, storeBonus, personalBonus, partnerSettings, setPartnerSettings, reportPin, isAdmin, onGoLedger }) {
+      const [month, setMonth] = useState(currentMonthStr());
+      const reportPinCfg = normalizeReportPin(reportPin);
+      const reportPinHash = reportPinCfg.hash;
+      const reportIsComputer = isComputerDevice();
       const list = useMemo(() => checkouts.filter((c) => (c.date || '').startsWith(month)), [checkouts, month]);
       const totalRev = list.reduce((s, c) => s + Number(c.total || 0), 0);
       const grossRev = list.reduce((s, c) => s + checkoutGrossAmount(c), 0);
@@ -3243,31 +3268,12 @@
           return { ...cfg, percents: { ...cfg.percents, [row.id]: val } };
         });
       };
-      if (reportNeedsPin && !reportUnlocked) {
-        return h('div', { className: 'max-w-sm mx-auto mt-10 bg-white p-6 rounded-2xl border border-[#e6dcd0] space-y-3 text-xs font-bold' },
-          h('div', { className: 'text-center space-y-1' },
-            h('div', { className: 'text-3xl' }, '🔒'),
-            h('div', { className: 'font-black text-base' }, '營運報表已上鎖'),
-            h('div', { className: 'text-[#9c826b]' }, reportPinCfg.scope === 'all' ? '所有裝置都需要密碼，請輸入數字密碼查看報表' : '目前裝置判定為電腦，請輸入數字密碼查看報表（手機免輸）')
-          ),
-          h('input', {
-            type: 'password', inputMode: 'numeric', autoComplete: 'off', maxLength: 8,
-            value: pinInput, placeholder: '4-8 位數字密碼',
-            onChange: (e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 8)),
-            onKeyDown: (e) => { if (e.key === 'Enter') tryUnlockReport(); },
-            className: 'w-full rounded-xl border px-3 py-2.5 text-center text-lg tracking-[0.4em]'
-          }),
-          pinError && h('div', { className: 'text-red-500 text-center' }, pinError),
-          h('button', { type: 'button', onClick: tryUnlockReport, className: 'w-full py-2.5 rounded-xl bg-[#8c6b4f] text-white font-black' }, '解鎖查看報表'),
-          h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed text-center' }, '忘記密碼時，管理員可到「系統設定」直接重設，不需舊密碼。')
-        );
-      }
       return h('div', { className: 'space-y-4 text-xs font-bold' },
-        !reportPinHash && h('div', { className: 'bg-amber-50 border border-amber-200 text-amber-800 p-3 rounded-2xl leading-relaxed' }, '尚未設定營運報表密碼：共用裝置登入管理員帳號時，任何人都能看到報表。可到「系統設定」設定 4-8 位數字密碼（建議 6 位以上）。'),
+        !reportPinHash && h('div', { className: 'bg-amber-50 border border-amber-200 text-amber-800 p-3 rounded-2xl leading-relaxed' }, '尚未設定敏感頁面密碼：共用裝置登入管理員帳號時，任何人都能看到營運報表/日記帳/業績薪酬/系統設定/人員管理。可到「系統設定」設定 4-8 位數字密碼（建議 6 位以上）。'),
         reportPinHash && h('div', { className: 'text-[11px] text-[#9c826b]' }, reportPinCfg.scope === 'all'
-          ? '🔒 報表密碼適用所有裝置（目前裝置：' + (reportIsComputer ? '電腦' : '手機/平板') + '）。'
-          : (reportIsComputer ? '🔒 目前裝置判定為電腦，進入報表需要密碼（手機免輸）。' : '📱 目前裝置判定為手機/平板，免輸密碼直接看報表（僅電腦需要密碼）。')),
-        h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center gap-2' }, h('span', { className: 'font-black text-sm' }, '營運報表月份'), h('span', { className: 'flex items-center gap-2' }, reportNeedsPin && h('button', { type: 'button', onClick: () => { setReportUnlocked(false); setPinInput(''); setPinError(''); }, className: 'px-3 py-1.5 rounded-xl border font-black' }, '🔒 上鎖'), h('input', { type: 'month', value: month, onChange: (e) => { if (e.target.value) setMonth(e.target.value); }, className: 'rounded-xl border px-3 py-1.5' }))),
+          ? '🔒 敏感頁面密碼適用所有裝置（目前裝置：' + (reportIsComputer ? '電腦' : '手機/平板') + '），閒置 5 分鐘或切到非敏感頁自動上鎖。'
+          : (reportIsComputer ? '🔒 目前裝置判定為電腦，敏感頁面需要密碼（手機免輸），閒置 5 分鐘或切到非敏感頁自動上鎖。' : '📱 目前裝置判定為手機/平板，免輸密碼（僅電腦需要密碼）。')),
+        h('div', { className: 'bg-white p-3 rounded-2xl border flex justify-between items-center gap-2' }, h('span', { className: 'font-black text-sm' }, '營運報表月份'), h('span', { className: 'flex items-center gap-2' }, h('input', { type: 'month', value: month, onChange: (e) => { if (e.target.value) setMonth(e.target.value); }, className: 'rounded-xl border px-3 py-1.5' }))),
         h('div', { className: 'grid grid-cols-2 gap-3' },
           h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '本月總營收（折抵前）'), h('div', { className: 'text-xl font-black' }, `$${grossRev}`), h('div', { className: 'text-[11px] text-[#9c826b] mt-0.5' }, `實際收款（折抵後）$${totalRev}`)),
           h('div', { className: 'bg-white p-4 rounded-2xl border' }, h('div', { className: 'text-[#9c826b]' }, '結帳筆數'), h('div', { className: 'text-xl font-black' }, `${list.length} 筆`))
@@ -3587,7 +3593,7 @@
           const hash = await hashReportPin(pinNew);
           if (typeof setReportPin === 'function') setReportPin((prev) => ({ hash, scope: normalizeReportPin(prev).scope }));
           setPinNew(''); setPinConfirm('');
-          setPinNotice('營運報表密碼已設定（適用範圍：' + (reportPinCfg.scope === 'all' ? '所有裝置' : '僅電腦，手機免輸') + '），離開報表頁即重新上鎖。');
+          setPinNotice('敏感頁面密碼已設定（適用範圍：' + (reportPinCfg.scope === 'all' ? '所有裝置' : '僅電腦，手機免輸') + '），切到非敏感頁或閒置 5 分鐘即重新上鎖。');
         } catch (err) {
           setPinNotice(err && err.message ? err.message : '設定失敗，請再試一次。');
         }
@@ -3671,10 +3677,10 @@
 
       return h('div', { className: 'space-y-4 text-xs font-bold' },
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
-          h('div', { className: 'font-black text-sm' }, '🔒 營運報表密碼'),
+          h('div', { className: 'font-black text-sm' }, '🔒 敏感頁面密碼'),
           h('div', { className: 'text-[11px] text-[#9c826b] leading-relaxed' }, reportPinSet
-            ? '目前已設定密碼：離開報表頁或重新整理即重新上鎖。兩位管理員共用同一組密碼。忘記密碼時可在此直接重設，不需舊密碼。'
-            : '尚未設定：共用裝置（如公司筆電）登入管理員帳號時，任何人都能打開營運報表。設定 4-8 位數字密碼後，進入報表需先解鎖（建議 6 位以上）。'),
+            ? '目前已設定密碼，鎖定頁面：營運報表、日記帳、業績薪酬、系統設定、人員管理。敏感頁之間切換不用重輸；切到非敏感頁、閒置 5 分鐘或重新整理即重新上鎖。兩位管理員共用同一組密碼。忘記密碼時可在此直接重設，不需舊密碼。'
+            : '尚未設定：共用裝置（如公司筆電）登入管理員帳號時，任何人都能打開營運報表、日記帳、業績薪酬、系統設定、人員管理。設定 4-8 位數字密碼後，進入這些敏感頁面需先解鎖（建議 6 位以上）。'),
           h('div', { className: 'space-y-1.5' },
             h('div', null, '密碼適用範圍'),
             h('div', { className: 'flex flex-wrap gap-2' },
@@ -3691,11 +3697,11 @@
           ),
           pinNotice && h('div', { className: 'text-[#8c6b4f]' }, pinNotice),
           pendingRemovePin && h(ConfirmModal, {
-            title: '確定移除營運報表密碼？',
-            desc: '移除後，登入管理員帳號的裝置可直接打開營運報表，不需輸入密碼。',
-            strongLabel: '我確認要移除報表密碼，不是誤觸。',
+            title: '確定移除敏感頁面密碼？',
+            desc: '移除後，登入管理員帳號的裝置可直接打開營運報表/日記帳/業績薪酬/系統設定/人員管理，不需輸入密碼。',
+            strongLabel: '我確認要移除敏感頁面密碼，不是誤觸。',
             onCancel: () => setPendingRemovePin(false),
-            onConfirm: () => { if (typeof setReportPin === 'function') setReportPin((prev) => ({ hash: '', scope: normalizeReportPin(prev).scope })); setPendingRemovePin(false); setPinNotice('營運報表密碼已移除。'); },
+            onConfirm: () => { if (typeof setReportPin === 'function') setReportPin((prev) => ({ hash: '', scope: normalizeReportPin(prev).scope })); setPendingRemovePin(false); setPinNotice('敏感頁面密碼已移除。'); },
           })
         ),
         h('div', { className: 'bg-white p-4 rounded-2xl border border-[#e6dcd0] space-y-3' },
@@ -3926,6 +3932,23 @@
       const [editingApt, setEditingApt] = useState(null);
       const [checkoutApt, setCheckoutApt] = useState(null);
       const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+      // 敏感頁面解鎖狀態只存記憶體；切到非敏感頁/閒置 5 分鐘/重新整理即重鎖。
+      const [pinUnlocked, setPinUnlocked] = useState(false);
+      const pinIsComputer = isComputerDevice();
+      const pinNeeded = sensitiveNeedsPin(reportPin, pinIsComputer);
+      const onSensitiveTab = SENSITIVE_TABS.includes(activeTab);
+      useEffect(() => { if (!onSensitiveTab) setPinUnlocked(false); }, [onSensitiveTab]);
+      useEffect(() => {
+        if (!pinUnlocked || !onSensitiveTab || !pinNeeded) return undefined;
+        let timer = null;
+        const arm = () => { if (timer) clearTimeout(timer); timer = setTimeout(() => setPinUnlocked(false), 5 * 60 * 1000); };
+        const onActivity = () => arm();
+        arm();
+        window.addEventListener('pointerdown', onActivity);
+        window.addEventListener('keydown', onActivity);
+        window.addEventListener('touchstart', onActivity);
+        return () => { if (timer) clearTimeout(timer); window.removeEventListener('pointerdown', onActivity); window.removeEventListener('keydown', onActivity); window.removeEventListener('touchstart', onActivity); };
+      }, [pinUnlocked, onSensitiveTab, pinNeeded, activeTab]);
 
       const [initialLoaded, setInitialLoaded] = useState(!db);
       const [cloudWriteEnabled, setCloudWriteEnabled] = useState(false);
@@ -4435,7 +4458,11 @@
               h('button', { type: 'button', onClick: () => { setEditingApt(null); setAptModalOpen(true); }, className: 'px-3.5 py-2 rounded-xl bg-[#8c6b4f] text-white text-xs font-black shadow' }, '+ 新增預約')
             ),
             h('div', { className: 'p-3 md:p-5 flex-1 overflow-y-auto' },
+              (onSensitiveTab && pinNeeded && pinUnlocked) && h('div', { className: 'flex justify-end mb-2' }, h('button', { type: 'button', onClick: () => setPinUnlocked(false), className: 'px-3 py-1.5 rounded-xl border bg-white text-xs font-black text-[#6e5540]' }, '🔒 上鎖敏感頁面')),
               h(ErrorBoundary, { key: activeTab },
+                (onSensitiveTab && isAdmin && pinNeeded && !pinUnlocked)
+                  ? h(SensitivePinLock, { pageLabel: SENSITIVE_TAB_LABELS[activeTab] || '此頁面', reportPin, isComputer: pinIsComputer, onUnlock: () => setPinUnlocked(true) })
+                  : h(window.React.Fragment, null,
                 activeTab === 'calendar' && h(PersonalCalendarView, { date: selectedDate, setDate: setSelectedDate, employees: visibleEmployees, appointments, daysOff, currentUser, setDaysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
                 activeTab === 'month' && h(MonthCalendarView, { key: currentUser.id, selectedDate, setSelectedDate, employees: visibleEmployees, allEmployees: employees, appointments, daysOff, setDaysOff, currentUser, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); } }),
                 activeTab === 'daily' && h(DailyView, { date: selectedDate, setDate: setSelectedDate, employees, appointments, customers, checkouts, lineTemplates, daysOff, currentUser, setDaysOff, onEdit: (a) => { setEditingApt(a); setAptModalOpen(true); }, onCheckout: (a) => { setCheckoutApt(a); setActiveTab('checkout'); } }),
@@ -4448,6 +4475,7 @@
                 activeTab === 'reports' && isAdmin && h(ReportsView, { checkouts, walletTxns, ledger, employees, promo, storeBonus, personalBonus, partnerSettings, setPartnerSettings, reportPin, isAdmin, onGoLedger: () => setActiveTab('ledger') }),
                 activeTab === 'staff' && isAdmin && h(StaffView, { employees, setEmployees, daysOff, promo, setPromo, storeBonus, setStoreBonus, personalBonus, setPersonalBonus, currentUserId: currentUser.id }),
                 activeTab === 'settings' && isAdmin && h(SettingsView, { services, setServices, categories, setCategories, topupPlans, setTopupPlans, lineTemplates, setLineTemplates, customers, setCustomers, checkouts, employees, reportPin, setReportPin, onExportData: exportData, onImportData: importData })
+                  )
               )
             )
           )
